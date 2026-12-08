@@ -7,6 +7,7 @@ one skill with a `SKILL.md`.
 - `frontend-design`: distinctive, intentional visual design for new or reshaped UI.
 - `hexagonal-architecture`: design, assess or migrate a codebase to ports and adapters with DDD, dependency injection and fakes over mocks.
 - `privacy-check`: privacy and security gate for apps that hold user data, before merging or deploying.
+- `project-coordinator`: permanently configure a T3 Code thread as an autonomous project coordinator that prevents cross-thread conflicts, dispatches isolated worktree workers, maintains `.t3-project/` state, tracks PRs, and checks cross-task gaps.
 - `security-audit`: inspect software for malicious behaviour, telemetry and supply-chain risk before installing it.
 - `strategic-coding`: approach every coding task strategically: the real need or root cause, related code, fit with the codebase's direction, and leaving it easier to change.
 
