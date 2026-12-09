@@ -10,8 +10,10 @@
 - **Default branch**: `main` (remote: `origin`)
 - **Packages / Apps**:
   - `<path>` — <purpose>
-- **Shared hotspots** (coordinate before editing in parallel):
+- **Semantic hotspots** (serialize if two tasks must edit the same file):
   - `<e.g. root package.json / lockfile, packages/shared-types/, prisma/schema.prisma>`
+- **Regenerable / append-only hotspots** (safe to parallelize; rebase + regenerate before merge):
+  - `<e.g. generated docs/public/, OpenAPI codegen output, CHANGELOG.md, documents/decisions.md>`
 
 ## Branch & PR Conventions
 - Branch naming: `feat/<slug>`, `fix/<slug>`, `chore/<slug>`

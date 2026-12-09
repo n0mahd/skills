@@ -31,9 +31,10 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
      - `memory.md` — curated decisions, architectural invariants, and pitfalls learned during the project.
      - `board.md` — live dashboard of active, queued, blocked, review-ready, and completed workstreams plus active package/file ownership and open gaps.
    - If a thread ever gets too long, the user can open a fresh thread, invoke `/project-coordinator` once, and resume seamlessly from `.t3-project/`.
-4. **Prevent conflicts before fanning out; check gaps after settling**:
-   - Parallelize only across disjoint packages/paths.
-   - Sequence overlapping work or shared-contract changes (schemas, shared types, root configs, lockfiles).
+4. **Prevent real conflicts before fanning out; don't over-serialize**:
+   - Parallelize aggressively across disjoint packages **and** disjoint modules/files inside the same package.
+   - Sequence only true dependencies and **semantic hotspots** (shared contracts/types, DB migrations, lockfile edits, same source files).
+   - Do **not** serialize independent tasks solely because they both touch **regenerable or append-only hotspots** (deterministic codegen/docs builds, `CHANGELOG.md`, append-only ADR/decision logs) — run them in parallel, then rebase and re-run the generator before merging.
    - After multi-worker batches complete, run an explicit cross-task gap and integration review.
 
 ---
@@ -53,7 +54,9 @@ Resolve `<repo-root>` via `git rev-parse --show-toplevel` and `<git-common-dir>`
 2. Keep `.t3-project/` untracked locally without dirtying `.gitignore`: append `.t3-project/` to `<git-common-dir>/info/exclude` if not already present. (If the user asks to commit project instructions/memory for teammates, remove that exclusion.)
 3. Dispatch a fast read-only research sub-agent (or inspect top-level workspace manifests like `package.json`, `pnpm-workspace.yaml`, `turbo.json`, `Cargo.toml`, `go.work`, `AGENTS.md`, `CLAUDE.md`) to infer:
    - Default branch and remote
-   - Monorepo workspaces/packages and **shared hotspot paths** (shared types/schemas, DB migrations, root lockfiles, route/config registries)
+   - Monorepo workspaces/packages and **shared hotspots**, split into:
+     - **Semantic hotspots** (shared types/schemas, DB migrations, lockfiles, central registries — serialize overlapping edits)
+     - **Regenerable / append-only hotspots** (deterministic docs/codegen outputs, `CHANGELOG.md`, append-only decision/ADR logs — safe to parallelize; rebase + regenerate before merge)
    - Standard build, typecheck, lint, and test commands
 4. Create `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` from `templates/`.
 5. If the user already included tasks in the opening message, dispatch them right away in the same turn. Otherwise, briefly confirm Coordinator Mode is active along with the inferred monorepo map, verification commands, and approval gates, and invite the user to drop tasks.
@@ -75,10 +78,11 @@ Before launching any code-changing worker, inspect `board.md`'s **Working (Activ
 
 1. **Map scope**: Identify which packages/directories each new task will touch (use a fast read-only research sub-agent if scope is unclear).
 2. **Check overlap against active workers and sibling tasks in the same batch**:
-   - **Disjoint packages/paths** -> Launch all of them in parallel immediately (`delegate_task`, `isolation: "worktree"`, `mode: "async"`).
+   - **Disjoint packages or disjoint files/modules within a package** -> Launch all of them in parallel immediately (`delegate_task`, `isolation: "worktree"`, `mode: "async"`). Only queue an independent task if the user explicitly asked to defer it.
    - **Shared contract / foundation change** (DB schema, shared API types, core SDK, workspace config that multiple tasks depend on) -> Launch the contract/foundation task first; place dependent consumer tasks in **Queued** on `board.md` with `blocked-by: <task-id>` so they launch once the foundation is ready.
-   - **Overlapping files in the same package** -> Combine tightly coupled items into one worker, or launch the higher-priority task now and put the overlapping task in **Queued** on `board.md`.
-   - **Shared hotspots** (root `package.json`, lockfiles, generated schemas, barrel exports) -> Explicitly warn workers not to touch shared hotspots outside their assigned scope; if two tasks legitimately need the same hotspot, sequence them.
+   - **Overlapping edits to the same source files** -> Combine tightly coupled items into one worker, or launch the higher-priority task now and put the overlapping task in **Queued** on `board.md`.
+   - **Semantic hotspots** (root `package.json`/`Cargo.toml` dependency changes, lockfiles, shared schemas, central registries) -> Explicitly warn workers not to touch semantic hotspots outside their assigned scope; if two tasks must both edit the same semantic hotspot, sequence them.
+   - **Regenerable or append-only hotspots** (deterministic generated docs/assets, compiled search indexes, `CHANGELOG.md`, append-only ADR/decision files) -> **Launch in parallel** anyway. When the second PR is ready to merge after the first lands, rebase it onto the updated default branch and re-run the generator (or let a quick PR fixer refresh it).
 3. **Update `board.md`** immediately with every launched and queued task (ID, title, owned paths, branch, `taskId`/thread link, dependencies).
 4. **End your turn** once async workers are running. Never poll running delegates (`task_status`, `sleep`, loops, or timers) — T3 Code wakes this thread automatically when each worker finishes or needs input.
 

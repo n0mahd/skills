@@ -62,10 +62,10 @@ Use this to keep the Coordinator's context window clean when mapping monorepo pa
 - Keep your response concise (under 30 lines).
 
 ## Required Output
-- Relevant packages and exact file paths
-- Shared hotspots or contracts involved (schemas, shared types, routes, configs)
-- Potential overlap or ordering dependencies between the listed tasks
-- Short recommendation on what can run in parallel vs. sequentially
+- Relevant packages and exact file/module paths
+- **Semantic hotspots** (shared contracts, lockfiles, same source files — require serialization) vs. **regenerable/append-only hotspots** (generated docs/codegen, append-only logs — safe to parallelize and regenerate on rebase)
+- True ordering dependencies vs. independent tasks
+- Short recommendation on what can run in parallel immediately vs. what must be sequenced
 ```
 
 ---
