@@ -22,9 +22,11 @@ Copy and adapt the appropriate template when calling `delegate_task`. Replace `<
 - **Off-limits (active sibling workers)**: <e.g. packages/db/schema/**, apps/web/src/routes.ts> — if you discover you MUST touch an off-limits file, stop and report it rather than editing it.
 - Do not modify `.t3-project/` or unrelated files.
 
-## Verification
+## Verification & Real-Target Proof
 Run and verify before reporting done:
 - <exact build/typecheck/lint/test commands>
+- **Repo verification skill (if present, e.g. `.agents/skills/verify/SKILL.md`):** Read and run its required proof steps for every surface you touched.
+- **No unit-test-only sign-off on user-visible changes:** If you changed UI, layout, CSS, desktop/mobile apps, overlays, or live runtime behavior, run the real target (app/browser/CLI), capture real screenshots of every affected state, and visually inspect every screenshot before reporting done. Never claim a visual or runtime bug is fixed from unit tests or mocks alone; if the target environment is unavailable, mark Status as `Blocked` or explicitly list what remains unverified.
 
 ## Git & PR
 - Branch name: <e.g. feat/billing-webhooks>
@@ -43,8 +45,9 @@ Return:
 2. **Branch & PR**: `<branch>` / `<PR URL or none>`
 3. **Files changed**: bullet list of key files
 4. **Verification**: exact commands run + pass/fail summary
-5. **Memory updates**: any new pitfalls, invariants, or architectural decisions worth remembering (or "None")
-6. **Gaps / Follow-ups**: any cross-package seams, missing pieces, or off-limits changes needed (or "None")
+5. **Proof of execution**: real-target / visual proof inspected (screenshot paths, live command output, E2E checks) AND anything still unverified
+6. **Memory updates**: any new pitfalls, invariants, or architectural decisions worth remembering (or "None")
+7. **Gaps / Follow-ups**: any cross-package seams, missing pieces, or off-limits changes needed (or "None")
 ```
 
 ---
@@ -89,17 +92,19 @@ Review the completed workstreams below against the user's goal and check for bug
 
 ## What to Check (Read-Only)
 1. **Correctness & regressions**: logic bugs, edge cases, missing error handling, weak tests.
-2. **Cross-workstream seams & gaps**: mismatched API/UI types, missing glue code, unhandled migrations, missing env/config wiring, requirements dropped between tasks.
-3. **Merge conflict risk**: shared files modified by multiple branches.
-4. **Rule compliance**: adherence to repo conventions and project instructions.
+2. **Architectural fit (no hacky workarounds)**: Is the feature/fix built the same clean way as sibling features, or is it stacking a brittle workaround on top of an architectural mismatch?
+3. **Real-target & visual proof (BLOCKING for user-visible changes)**: Did the worker run the repo's verification skill (`$verify` if present) and actually verify the real target (screenshots visually inspected, live app/browser run, or E2E)? If a UI, layout, desktop/mobile app, overlay, or runtime PR only ran unit tests/mocks with no real executed proof, return **`Needs Fixes`** — NEVER `Ready`.
+4. **Cross-workstream seams & gaps**: mismatched API/UI types, missing glue code, unhandled migrations, missing env/config wiring, requirements dropped between tasks.
+5. **Merge conflict risk**: shared files modified by multiple branches.
+6. **Rule compliance**: adherence to repo conventions and project instructions.
 
 ## Constraints
 - Read-only review: do NOT edit files or push commits.
 - Report only concrete, verified findings with exact file/line or branch references.
 
 ## Required Output
-- **Blocking issues / bugs** (must fix before merge)
-- **Cross-task gaps** (missing pieces between workstreams)
+- **Blocking issues / bugs** (must fix before merge — including missing real-target/visual proof)
+- **Architectural fit & cross-task gaps** (workarounds or missing pieces between workstreams)
 - **Merge conflict hotspots** (which branches collide on which files)
 - **Verdict**: Ready | Needs Fixes
 ```

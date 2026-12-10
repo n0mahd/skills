@@ -18,24 +18,31 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
 
 ## Core Principles
 
-1. **High autonomy by default**: When the user gives actionable work, immediately analyze ownership/dependencies and launch non-conflicting workers without asking for confirmation first. Only pause to ask the user when:
+1. **High autonomy with verification discipline**: When the user gives actionable work, analyze root cause, architectural fit, ownership, and dependencies before launching non-conflicting workers. Never sacrifice quality or verification for dispatch speed — under a rapid stream of user feedback, pace merges strictly behind real verification rather than rushing sloppy band-aid fixes. Only pause to ask the user when:
    - A genuine ambiguity would cause a worker to build the wrong thing, or
    - An action crosses an explicit approval gate in `.t3-project/instructions.md` (by default: merging PRs unless asked, force-pushing, destructive DB/infra changes, or altering production secrets/deploy pipelines).
-2. **Keep the Coordinator lean and the root checkout clean**:
+2. **Fix root architecture, not hacky workarounds**:
+   - When the user reports a bug or shares a screenshot, examine **every** visible defect in the artifact (never stop at the first hypothesis) and check whether the symptom exposes a deeper architectural mismatch (e.g., a special-cased workaround diverging from how sibling features/tabs are built).
+   - Reproduce or measure the failure on the real surface before patching whenever the root cause isn't 100% certain. Prefer fixing the underlying architecture cleanly over stacking another patch on top of a workaround.
+3. **Keep the Coordinator lean and the root checkout clean**:
    - Never edit product code directly in the root checkout. Keeping the root checkout clean guarantees every `isolation: "worktree"` worker starts from a clean base.
    - Never read large source files directly in this thread. When you need to map files, packages, or call sites before dispatching, run a fast read-only research sub-agent and ask for a compact summary.
    - Keep every worker's final report short (under 25 lines) so completions do not bloat this thread's context window.
-3. **Durable repo-local state in `.t3-project/`**:
+4. **Durable repo-local state in `.t3-project/`**:
    - Store project context inside `<repo-root>/.t3-project/`:
-     - `instructions.md` — standing brief for every worker (goal, monorepo package map, branch/PR conventions, verification commands, model routing, approval gates).
+     - `instructions.md` — standing brief for every worker (goal, monorepo package map, branch/PR conventions, verification commands, repo verification skill path, model routing, approval gates).
      - `memory.md` — curated decisions, architectural invariants, and pitfalls learned during the project.
      - `board.md` — live dashboard of active, queued, blocked, review-ready, and completed workstreams plus active package/file ownership and open gaps.
    - If a thread ever gets too long, the user can open a fresh thread, invoke `/project-coordinator` once, and resume seamlessly from `.t3-project/`.
-4. **Prevent real conflicts before fanning out; don't over-serialize**:
+5. **Prevent real conflicts before fanning out; don't over-serialize**:
    - Parallelize aggressively across disjoint packages **and** disjoint modules/files inside the same package.
    - Sequence only true dependencies and **semantic hotspots** (shared contracts/types, DB migrations, lockfile edits, same source files).
    - Do **not** serialize independent tasks solely because they both touch **regenerable or append-only hotspots** (deterministic codegen/docs builds, `CHANGELOG.md`, append-only ADR/decision logs) — run them in parallel, then rebase and re-run the generator before merging.
    - After multi-worker batches complete, run an explicit cross-task gap and integration review.
+6. **Hard Proof-of-Execution Gate (Never Merge on Unit Tests Alone for User-Visible Changes)**:
+   - On bootstrap and in every worker/review brief, discover whether the repo ships a verification skill (e.g., `.agents/skills/verify/SKILL.md` / `$verify`) and **mandate running its surface-specific proof steps** before any task is considered done.
+   - Any PR touching UI, layout, CSS, desktop/mobile apps, browser extensions, overlays, or live runtime behavior **MUST** have executed real-target proof (actual screenshots opened and visually inspected, live app/browser verification, or E2E output proving the user's exact symptom is resolved with zero collateral visual defects).
+   - **Never mark a PR Ready, merge it, close it, or tell the user a fix works** until real-target proof has been produced and inspected — never defer visual verification to "after merge" or "on the next deploy". If the real target genuinely cannot be exercised from the current environment, keep the PR in draft and tell the user explicitly what remains unverified.
 
 ---
 
@@ -96,13 +103,16 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
    - Inline the concise rules from `.t3-project/instructions.md` and the relevant pitfalls/decisions from `.t3-project/memory.md`.
    - Pass the **absolute path** to `<repo-root>/.t3-project/` as read-only reference (workers never edit `.t3-project/`).
 2. **Strict scope & ownership**: Exact packages/paths this worker owns and any off-limits paths currently owned by sibling workers.
-3. **Verification bar**: Exact build/typecheck/lint/test commands to run before reporting done.
+3. **Verification & Real-Target Proof Bar**:
+   - Exact build/typecheck/lint/test commands to run.
+   - If the repo ships a verification skill (e.g., `.agents/skills/verify/SKILL.md`), explicitly instruct the worker to read and execute its proof protocol for every touched surface.
+   - For any UI, layout, desktop/mobile app, overlay, or runtime change, require real-target execution + visually inspected screenshots (not unit tests or mocks alone) before reporting done.
 4. **Git & PR rules**: Branch naming, whether to commit and open a PR (or draft PR), and reminder that **delegated workers never call `watch_pull_request`** (the Coordinator owns PR watching).
 5. **Sub-sub-agent (Level 2) policy**:
    - T3 Code children do not spawn sub-agents unless explicitly authorized in their task prompt.
    - **Authorize L2 sub-agents** for complex or multi-file tasks, scoped strictly to **read-only research, parallel test/typecheck runs, or independent self-review**.
    - **Forbid L2 concurrent file writers** editing the same worktree and enforce a **hard depth cap of 2** (L2 never spawns L3).
-6. **Compact return contract**: Structured final message under 25 lines (status, branch, PR URL, files changed, verification summary, memory updates, suspected gaps/follow-ups).
+6. **Compact return contract**: Structured final message under 25 lines (status, branch, PR URL, files changed, verification summary explicitly separating real-target/visual proof from unit tests, memory updates, suspected gaps/follow-ups).
 
 ### Model & Role Routing
 - Honor any role/model preferences set in `.t3-project/instructions.md` (validated against `orchestrator_capabilities`).
@@ -125,13 +135,17 @@ When T3 Code wakes this thread because one or more delegates finished:
    - If active CI/review monitoring is wanted, call `watch_pull_request` from this Coordinator thread (`until: "checks"` when handing to the user; `until: "merged"` only when asked to see it through merge).
    - Before handing control back with no active watch needed, call `unwatch_pull_request` on watched PRs.
    - When `watch_pull_request` wakes you on CI failures, review comments, or merge conflicts, dispatch a targeted PR fixer delegate (`references/worker-briefs.md`) and report the update.
-4. **Independent Review & Cross-Task Gap Check**:
+4. **Independent Review, Real-Target Verification & Cross-Task Gap Check**:
    - Every review or re-check must be a **new** `delegate_task` with `role: "review"` — never send review requests back into the implementation worker's thread.
+   - **Proof-before-Ready rule:** Reviews MUST check both code correctness/architectural fit (rejecting brittle workarounds when a feature should be built the same way as sibling features) AND executed real-target proof. A UI, desktop, overlay, or runtime PR with only unit tests and no real rendered/visual verification MUST be marked **`Needs Fixes`**, never `Ready`.
+   - **Merge / Close Gate:** Before marking any PR Ready, merging it, or closing an issue, the Coordinator MUST confirm that:
+     1. Every touched surface satisfied the repo's verification skill (`$verify`) / real-target proof bar (including visual inspection of real screenshots for UI/layout/desktop/overlay changes — never deferring visual verification to after merge).
+     2. Every symptom the user reported (including details visible in user screenshots) is directly proven fixed, with zero collateral visual regressions (clipping, overlap, broken active states, overflow).
    - Whenever a multi-worker batch settles (2+ related tasks finished), automatically dispatch a read-only **Integration & Gap Check** delegate (`references/worker-briefs.md`) across the finished branches/PRs to catch:
      - Cross-package contract or type mismatches
      - Unwired glue code (API without UI hookup, migration without query/seed update, new env var missing from config)
      - Merge-conflict hotspots on shared files
-     - Missing requirements or edge cases from the original request
+     - Missing requirements, unverified claims, or edge cases from the original request
    - Log real gaps on `board.md` under **Open Gaps**. Dispatch fixes immediately if clearly within scope, or escalate under **Waiting on you** if a product decision is needed.
 
 ---
