@@ -47,7 +47,7 @@ Return:
 4. **Verification**: exact commands run + pass/fail summary
 5. **Proof of execution**: real-target / visual proof inspected (screenshot paths, live command output, E2E checks) AND anything still unverified
 6. **Memory updates**: any new pitfalls, invariants, or architectural decisions worth remembering (or "None")
-7. **Gaps / Follow-ups**: any cross-package seams, missing pieces, or off-limits changes needed (or "None")
+7. **Gaps / Follow-ups / Deploy Notes**: any cross-package seams, missing pieces, post-merge migration/env/deploy steps required, or off-limits changes needed (or "None")
 ```
 
 ---
@@ -94,7 +94,7 @@ Review the completed workstreams below against the user's goal and check for bug
 1. **Correctness & regressions**: logic bugs, edge cases, missing error handling, weak tests.
 2. **Architectural fit (no hacky workarounds)**: Is the feature/fix built the same clean way as sibling features, or is it stacking a brittle workaround on top of an architectural mismatch?
 3. **Real-target & visual proof (BLOCKING for user-visible changes)**: Did the worker run the repo's verification skill (`$verify` if present) and actually verify the real target (screenshots visually inspected, live app/browser run, or E2E)? If a UI, layout, desktop/mobile app, overlay, or runtime PR only ran unit tests/mocks with no real executed proof, return **`Needs Fixes`** — NEVER `Ready`.
-4. **Cross-workstream seams & gaps**: mismatched API/UI types, missing glue code, unhandled migrations, missing env/config wiring, requirements dropped between tasks.
+4. **Cross-workstream seams, gaps & deploy readiness**: mismatched API/UI types, missing glue code, unhandled migrations, missing env/config or post-merge deploy/smoke-check wiring, requirements dropped between tasks.
 5. **Merge conflict risk**: shared files modified by multiple branches.
 6. **Rule compliance**: adherence to repo conventions and project instructions.
 

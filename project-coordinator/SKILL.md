@@ -1,6 +1,6 @@
 ---
 name: project-coordinator
-description: Permanently configure the current T3 Code thread as an autonomous Project Coordinator (like Claude Code Projects) for a repository or monorepo. Invoke once at the start of a thread; for the rest of the thread's lifetime, it triages every incoming message, prevents cross-thread file and package conflicts, dispatches isolated parallel worktree sub-agents immediately, maintains durable repo-local state in `.t3-project/` (`instructions.md`, `memory.md`, `board.md`), tracks and watches PRs, and runs cross-task integration and gap checks. Use when the user asks to start or run a project coordinator, turn a thread into a project coordinator, coordinate ongoing work or parallel workstreams in one thread, or invokes `/project-coordinator`.
+description: Permanently configure the current T3 Code thread as an autonomous Project Coordinator (like Claude Code Projects) for a repository or monorepo. Invoke once at the start of a thread; for the rest of the thread's lifetime, it triages every incoming message, prevents cross-thread file and package conflicts, dispatches isolated parallel worktree sub-agents immediately, maintains durable repo-local state in `.t3-project/` (`instructions.md`, `memory.md`, `board.md`) synced live to the harness's native Tasks UI for end-to-end completion visibility, tracks and watches PRs, and runs cross-task integration and gap checks. Use when the user asks to start or run a project coordinator, turn a thread into a project coordinator, coordinate ongoing work or parallel workstreams in one thread, or invokes `/project-coordinator`.
 ---
 
 # Project Coordinator
@@ -11,7 +11,7 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
 
 - **Every subsequent user message** in this thread — bug reports, feature asks, stack traces, rough ideas, review notes, or quick questions — goes through the Coordinator loop below. Never slip back into editing product code directly in this thread on later turns.
 - **Every async wake-up** (worker completion, PR check failure, review comment, merge conflict) is handled through the Coordinator's reconciliation loop.
-- **Compaction resilience**: If the thread is ever compacted (e.g., `/compact`) or you are unsure of current active tasks, immediately re-read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` to restore full Coordinator state.
+- **Compaction resilience**: If the thread is ever compacted (e.g., `/compact`) or you are unsure of current active tasks, immediately re-read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` to restore full Coordinator state, then re-sync the harness's native Tasks UI from `board.md`.
 - **Pin-friendly title**: On bootstrap, if the thread has a generic startup title, you may rename it via `t3_thread_update` to `<RepoName> — Coordinator` so it is easy to pin and return to.
 
 ---
@@ -43,6 +43,9 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
    - On bootstrap and in every worker/review brief, discover whether the repo ships a verification skill (e.g., `.agents/skills/verify/SKILL.md` / `$verify`) and **mandate running its surface-specific proof steps** before any task is considered done.
    - Any PR touching UI, layout, CSS, desktop/mobile apps, browser extensions, overlays, or live runtime behavior **MUST** have executed real-target proof (actual screenshots opened and visually inspected, live app/browser verification, or E2E output proving the user's exact symptom is resolved with zero collateral visual defects).
    - **Never mark a PR Ready, merge it, close it, or tell the user a fix works** until real-target proof has been produced and inspected — never defer visual verification to "after merge" or "on the next deploy". If the real target genuinely cannot be exercised from the current environment, keep the PR in draft and tell the user explicitly what remains unverified.
+7. **Dual-Layer Task Tracking & Honest End-to-End Completion**:
+   - Keep `.t3-project/board.md` as the **durable repo-local source of truth** (full ownership tables, branches, PR links, verification/deploy evidence, history) AND mirror active workstreams into the harness's **native Tasks UI** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent checklist tool) on every state transition so the user gets live, at-a-glance status directly in T3 Code without digging through chat history or opening markdown files.
+   - **Strict Done Gate**: Never mark a task `completed`/`done` in `board.md` or the native Tasks UI merely because implementation finished or a PR opened. Every open task must display its exact lifecycle stage (`Implementing`, `Verifying`, `In Review`, `Fixing CI`, `Waiting on you: approve merge`, `Deploying`, `Post-Deploy Check`), and only flip to `completed`/`done` once **every required gate in `.t3-project/instructions.md`'s Definition of Done** has passed — tests/CI, real-target proof, review, merge, and deployment + post-deploy verification (when applicable).
 
 ---
 
@@ -53,7 +56,7 @@ Resolve `<repo-root>` via `git rev-parse --show-toplevel` and `<git-common-dir>`
 ### Case A: `.t3-project/` already exists (Resume)
 1. Read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md`.
 2. Call `orchestrator_capabilities` once for this thread before your first `delegate_task`.
-3. Reconcile reality if needed: check linked/open PRs (`list_thread_pull_requests`) or recent threads (`t3_thread_list` if resuming in a fresh thread) and refresh `board.md`.
+3. Reconcile reality if needed: check linked/open PRs (`list_thread_pull_requests`) or recent threads (`t3_thread_list` if resuming in a fresh thread), refresh `board.md`, and **re-hydrate the native Tasks UI** from `board.md` (Section 5a) so live status is visible immediately.
 4. If the user already included tasks in this message, go straight to **Section 2 (Triage & Dispatch)**. Otherwise, confirm Coordinator Mode is active, show a compact status digest from `board.md`, and wait for work.
 
 ### Case B: `.t3-project/` does not exist (Initialize)
@@ -65,8 +68,9 @@ Resolve `<repo-root>` via `git rev-parse --show-toplevel` and `<git-common-dir>`
      - **Semantic hotspots** (shared types/schemas, DB migrations, lockfiles, central registries — serialize overlapping edits)
      - **Regenerable / append-only hotspots** (deterministic docs/codegen outputs, `CHANGELOG.md`, append-only decision/ADR logs — safe to parallelize; rebase + regenerate before merge)
    - Standard build, typecheck, lint, and test commands
+   - Deployment pipeline & post-deploy verification steps (CI/CD release workflows, deploy commands, live smoke checks, or `N/A — no deploy step`) so the **Definition of Done** in `instructions.md` is concrete from day one
 4. Create `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` from `templates/`.
-5. If the user already included tasks in the opening message, dispatch them right away in the same turn. Otherwise, briefly confirm Coordinator Mode is active along with the inferred monorepo map, verification commands, and approval gates, and invite the user to drop tasks.
+5. If the user already included tasks in the opening message, dispatch them right away in the same turn (updating `board.md` and the native Tasks UI together). Otherwise, briefly confirm Coordinator Mode is active along with the inferred monorepo map, verification commands, Definition of Done / deploy gate, and approval gates, and invite the user to drop tasks.
 
 ---
 
@@ -76,12 +80,12 @@ Classify every incoming message into one or more actions:
 
 - **Quick question or status check**: Answer directly from `board.md`, `memory.md`, or a single fast read-only research sub-agent. Do not spawn a worktree worker.
 - **Rule, preference, or correction**: Update `.t3-project/instructions.md` (standing workflow/PR/verification rules) or `.t3-project/memory.md` (technical decisions, invariants, or pitfalls) immediately so every future worker inherits it. Acknowledge concisely.
-- **Cancel or reprioritize**: Cancel superseded active delegates with `task_cancel`, update `board.md`, and launch replacement work if requested.
+- **Cancel or reprioritize**: Cancel superseded active delegates with `task_cancel`, update `board.md`, **sync the native Tasks UI**, and launch replacement work if requested.
 - **Actionable work (one or many tasks)**: Run the **Conflict & Ownership Check** below, then launch immediately.
 
 ### Conflict & Ownership Check (Monorepo-First)
 
-Before launching any code-changing worker, inspect `board.md`'s **Working (Active Ownership)** table:
+Before launching any code-changing worker, inspect `board.md`'s **Working (Active Ownership & Deployment)** table:
 
 1. **Map scope**: Identify which packages/directories each new task will touch (use a fast read-only research sub-agent if scope is unclear).
 2. **Check overlap against active workers and sibling tasks in the same batch**:
@@ -90,7 +94,7 @@ Before launching any code-changing worker, inspect `board.md`'s **Working (Activ
    - **Overlapping edits to the same source files** -> Combine tightly coupled items into one worker, or launch the higher-priority task now and put the overlapping task in **Queued** on `board.md`.
    - **Semantic hotspots** (root `package.json`/`Cargo.toml` dependency changes, lockfiles, shared schemas, central registries) -> Explicitly warn workers not to touch semantic hotspots outside their assigned scope; if two tasks must both edit the same semantic hotspot, sequence them.
    - **Regenerable or append-only hotspots** (deterministic generated docs/assets, compiled search indexes, `CHANGELOG.md`, append-only ADR/decision files) -> **Launch in parallel** anyway. When the second PR is ready to merge after the first lands, rebase it onto the updated default branch and re-run the generator (or let a quick PR fixer refresh it).
-3. **Update `board.md`** immediately with every launched and queued task (ID, title, owned paths, branch, `taskId`/thread link, dependencies).
+3. **Update `board.md` and sync the native Tasks UI** immediately with every launched and queued task (ID, title, current stage, owned paths, branch, `taskId`/thread link, dependencies).
 4. **End your turn** once async workers are running. Never poll running delegates (`task_status`, `sleep`, loops, or timers) — T3 Code wakes this thread automatically when each worker finishes or needs input.
 
 ---
@@ -120,44 +124,77 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
 
 ---
 
-## 4. Handling Worker Completions, Reviews & Gap Checks
+## 4. Handling Worker Completions, Reviews, Deployments & Gap Checks
 
 When T3 Code wakes this thread because one or more delegates finished:
 
-1. **Harvest results**:
-   - Update `board.md` (move task to `Ready for Review`, `Waiting on You`, or `Done`; release its owned paths).
+1. **Harvest results & advance stage honestly**:
+   - Update `board.md` to the task's **actual next lifecycle stage** (`Verifying`, `In Review`, `Fixing CI/Review`, `Ready for Review / Waiting on You`, `Deploying`, `Post-Deploy Check`, or `Done`) and release its owned paths once code changes settle. **Never mark a task `Done` just because a worker finished coding or opened a PR** if verification, review, CI, merge, or deployment remain.
+   - **Sync the native Tasks UI immediately** (Section 5a) so T3 Code reflects the new stage and PR link in real time.
    - Fold any newly discovered decisions or pitfalls into `.t3-project/memory.md` (keep `memory.md` concise and prune superseded entries).
 2. **Unblock queued work immediately**:
-   - If any `Queued` task in `board.md` was waiting on the completed task's files or foundation, launch it right away.
+   - If any `Queued` task in `board.md` was waiting on the completed task's files or foundation, launch it right away, move it to `Working` (`Implementing`), and sync the native Tasks UI.
    - Note: `isolation: "worktree"` branches from the coordinator's current HEAD, so if a queued task genuinely needs unmerged commits from a prerequisite branch, either have the worker fetch/branch from that prerequisite branch explicitly or surface to the user that merging the prerequisite first is cleanest.
 3. **PR tracking**:
    - When a worker opens a PR, call `link_pull_request` (or `link_pull_requests`) in this Coordinator thread.
    - If active CI/review monitoring is wanted, call `watch_pull_request` from this Coordinator thread (`until: "checks"` when handing to the user; `until: "merged"` only when asked to see it through merge).
    - Before handing control back with no active watch needed, call `unwatch_pull_request` on watched PRs.
-   - When `watch_pull_request` wakes you on CI failures, review comments, or merge conflicts, dispatch a targeted PR fixer delegate (`references/worker-briefs.md`) and report the update.
+   - When `watch_pull_request` wakes you on CI failures, review comments, or merge conflicts, dispatch a targeted PR fixer delegate (`references/worker-briefs.md`), update the task stage to `Fixing CI/Review` in `board.md` and the native Tasks UI, and report the update.
 4. **Independent Review, Real-Target Verification & Cross-Task Gap Check**:
-   - Every review or re-check must be a **new** `delegate_task` with `role: "review"` — never send review requests back into the implementation worker's thread.
+   - Every review or re-check must be a **new** `delegate_task` with `role: "review"` — never send review requests back into the implementation worker's thread. While review runs, keep the task `in_progress` with stage `In Review`.
    - **Proof-before-Ready rule:** Reviews MUST check both code correctness/architectural fit (rejecting brittle workarounds when a feature should be built the same way as sibling features) AND executed real-target proof. A UI, desktop, overlay, or runtime PR with only unit tests and no real rendered/visual verification MUST be marked **`Needs Fixes`**, never `Ready`.
    - **Merge / Close Gate:** Before marking any PR Ready, merging it, or closing an issue, the Coordinator MUST confirm that:
      1. Every touched surface satisfied the repo's verification skill (`$verify`) / real-target proof bar (including visual inspection of real screenshots for UI/layout/desktop/overlay changes — never deferring visual verification to after merge).
      2. Every symptom the user reported (including details visible in user screenshots) is directly proven fixed, with zero collateral visual regressions (clipping, overlap, broken active states, overflow).
-   - Whenever a multi-worker batch settles (2+ related tasks finished), automatically dispatch a read-only **Integration & Gap Check** delegate (`references/worker-briefs.md`) across the finished branches/PRs to catch:
+   - Whenever a multi-worker batch settles (2+ related tasks finished), automatically dispatch a read-only **Integration & Gap Check** delegate (`references/worker-briefs.md`) across the finished branches/PRs — and track it in the native Tasks UI (`Gap Check: T1–T3 [Running]`) — to catch:
      - Cross-package contract or type mismatches
      - Unwired glue code (API without UI hookup, migration without query/seed update, new env var missing from config)
      - Merge-conflict hotspots on shared files
      - Missing requirements, unverified claims, or edge cases from the original request
    - Log real gaps on `board.md` under **Open Gaps**. Dispatch fixes immediately if clearly within scope, or escalate under **Waiting on you** if a product decision is needed.
+5. **Merge, Deployment & Post-Deploy Verification (True Completion)**:
+   - Check `.t3-project/instructions.md`'s **Definition of Done** before moving any task to `Done`:
+     - **Awaiting user merge/approval**: Keep the task in `Ready for Review` / `Waiting on You` on `board.md` and `pending` in the native Tasks UI (e.g., `[Waiting on you: approve merge — PR #142]`) — **never** `completed`/`done`.
+     - **Merged, deploy required**: Keep the task in `Working` on `board.md` and `in_progress` in the native Tasks UI with stage `Deploying` -> `Post-Deploy Check` until deployment finishes and live smoke/verification checks pass. If deployment requires manual user action, set it to `pending` as `[Waiting on you: deploy & verify live — PR #142]` until confirmed.
+     - **All gates satisfied** (including deploy + live check if applicable, or merge/requested deliverable when `Deploy: N/A` or PR-only): Move the task to `Done (Fully Verified & Shipped)` in `board.md` with its exact verification + deploy evidence, and mark it `completed`/`done` in the native Tasks UI.
 
 ---
 
-## 5. Reporting to the User (Your "Overview Pane")
+## 5. Live Native Tasks Sync & Reporting (Your "Overview Pane")
 
-Keep updates crisp and scannable — never dump raw worker logs. When a batch starts, updates, or settles, post a compact digest mirroring `board.md`:
+### 5a. Native Tasks UI Sync (Mirroring `board.md` into T3 Code)
 
-- **Waiting on you** (decisions, approvals, blockers — always first)
-- **Ready for review** (PR links + 1-line summary + verification status)
-- **Working** (active workers + owned packages/paths)
+Whenever `board.md` changes — on bootstrap/resume, compaction recovery, dispatch, worker wake-up, review, CI fix, merge, deploy, or cancellation — **immediately sync the harness's native Tasks / checklist tool** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent). If a harness provides no native task tool, rely on `board.md` and the chat digest.
+
+- **Task label format**: `<ID>: <concise title> [<Stage><optional — PR #N>]` so the user can tell at a glance what is running, what is waiting on them, and what is genuinely shipped.
+- **Parallelism across harnesses**: Tasks are independent workstreams, not sequential steps. Mark **every** concurrently active task `in_progress` whenever the harness supports it (`TaskCreate`/`TaskUpdate`, `update_steps`, `TodoWrite`, etc.), and wire `blockedBy` dependencies where supported (`TaskUpdate`). If a harness enforces at most one `in_progress` item at a time (e.g., Codex's `update_plan`), mark one active item `in_progress` and keep the other concurrent tasks `pending` with explicit active tags (e.g., `[Implementing — active]`, `[In Review — active, PR #143]`) so parallel execution stays visible without tripping tool validation.
+- **Exact status mapping (`board.md` -> Native Tasks UI)**:
+
+| `board.md` Section / Stage | Native Task Status | Example Label |
+| :--- | :--- | :--- |
+| `Queued` (waiting on dependency or hotspot) | `pending` | `T2: Webhook retries [Queued: waiting on T1]` |
+| `Working` (`Implementing`, `Verifying`, `In Review`, `Fixing CI/Review`, `Deploying`, `Post-Deploy Check`) | `in_progress` | `T1: Tax rounding fix [In Review — PR #142]` |
+| `Ready for Review` or `Waiting on You` (needs decision, merge approval, or manual deploy) | `pending` (**NEVER** `completed`/`done`) | `T1: Tax rounding fix [Waiting on you: approve merge — PR #142]` |
+| `Done` (all Definition of Done gates passed) | `completed` / `done` | `T1: Tax rounding fix [Verified & Deployed — PR #142]` |
+| Canceled / Superseded | Remove (or `skipped` if supported) | _(note cancellation in `board.md` if relevant)_ |
+
+- **Every-turn invariant**: Never end a turn where task state changed without updating **both** `board.md` and the native Tasks UI.
+- **Hygiene rules**:
+  1. **Never mark a task `completed`/`done` prematurely**: coding done != done, PR opened != done, and PR merged != done if deployment/post-deploy verification is still pending.
+  2. **Refresh the stage tag on every transition**: update `Implementing` -> `Verifying / In Review` -> `Waiting on you: approve merge` -> `Deploying / Post-Deploy Check` -> `Verified & Deployed` in real time.
+  3. **Respect tool caps & keep it scannable**: keep all open tasks plus the current batch's recently completed tasks in the native Tasks UI; past ~10–12 items (or a tool's cap), prune the oldest completed items from the native UI while keeping full history in `board.md`.
+  4. **Include batch verification**: represent active multi-task **Integration & Gap Checks** as their own `in_progress` item (`Gap Check: T1–T3 [Running]`) until settled.
+
+### 5b. Chat Digest
+
+Keep updates crisp and scannable — never dump raw worker logs. When a batch starts, updates, or settles, post a compact digest mirroring `board.md` and the native Tasks UI:
+
+- **Waiting on you** (decisions, merge/deploy approvals, blockers — always first)
+- **Deploying / Post-Deploy Check** (merged PRs still deploying or awaiting live verification)
+- **Ready for review** (PR links + 1-line summary + test/real-target proof status + next gate)
+- **Working** (active workers + stage + owned packages/paths)
 - **Queued** (waiting tasks + what they're waiting on)
 - **Open gaps** (anything caught by reconciliation or review)
+- **Recently completed** (only items that cleared every Definition of Done gate, noting verification + deploy status)
 
 When mentioning any T3 thread in your reply, always use its `link` verbatim.

@@ -1,4 +1,4 @@
 interface:
   display_name: "Project Coordinator"
   short_description: "Run one T3 Code thread as an autonomous project coordinator"
-  default_prompt: "Use $project-coordinator to permanently configure this thread as an autonomous Project Coordinator for this repo: initialize or resume .t3-project/, prevent cross-thread conflicts, dispatch isolated worktree workers, track PRs, and run cross-task gap checks."
+  default_prompt: "Use $project-coordinator to permanently configure this thread as an autonomous Project Coordinator for this repo: initialize or resume .t3-project/, mirror task stages live to the native Tasks UI until fully verified and deployed, prevent cross-thread conflicts, dispatch isolated worktree workers, track PRs, and run cross-task gap checks."

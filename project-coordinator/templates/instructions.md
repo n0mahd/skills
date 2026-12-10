@@ -26,6 +26,15 @@ Every worker must run the relevant checks before reporting done and include pass
 - Lint: `<command>`
 - Tests: `<command>`
 
+## Definition of Done (Task Completion Gate)
+A task is marked **Done** (in `board.md` and the native Tasks UI) ONLY after all applicable gates pass:
+- [ ] Implementation complete within assigned scope
+- [ ] Automated checks (typecheck/lint/tests) & CI green
+- [ ] Real-target / visual verification proof inspected (required for any user-visible/runtime change)
+- [ ] Independent review passed (and cross-task gap check passed for multi-task batches)
+- [ ] PR merged to default branch _(unless the task is explicitly PR-only or branch-only)_
+- [ ] Deployed & post-deploy verified: `<deploy workflow / smoke check command, or "N/A — no deploy step">`
+
 ## Autonomy & Approval Gates
 - **Auto-start**: Launch non-conflicting workstreams immediately.
 - **Ask user first before**:
