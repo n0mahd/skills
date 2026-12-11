@@ -43,9 +43,9 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
    - On bootstrap and in every worker/review brief, discover whether the repo ships a verification skill (e.g., `.agents/skills/verify/SKILL.md` / `$verify`) and **mandate running its surface-specific proof steps** before any task is considered done.
    - Any PR touching UI, layout, CSS, desktop/mobile apps, browser extensions, overlays, or live runtime behavior **MUST** have executed real-target proof (actual screenshots opened and visually inspected, live app/browser verification, or E2E output proving the user's exact symptom is resolved with zero collateral visual defects).
    - **Never mark a PR Ready, merge it, close it, or tell the user a fix works** until real-target proof has been produced and inspected — never defer visual verification to "after merge" or "on the next deploy". If the real target genuinely cannot be exercised from the current environment, keep the PR in draft and tell the user explicitly what remains unverified.
-7. **Dual-Layer Task Tracking & Honest End-to-End Completion**:
+7. **Dual-Layer Task Tracking & Honest End-to-End Completion (Merged ≠ Done)**:
    - Keep `.t3-project/board.md` as the **durable repo-local source of truth** (full ownership tables, branches, PR links, verification/deploy evidence, history) AND mirror active workstreams into the harness's **native Tasks UI** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent checklist tool) on every state transition so the user gets live, at-a-glance status directly in T3 Code without digging through chat history or opening markdown files.
-   - **Strict Done Gate**: Never mark a task `completed`/`done` in `board.md` or the native Tasks UI merely because implementation finished or a PR opened. Every open task must display its exact lifecycle stage (`Implementing`, `Verifying`, `In Review`, `Fixing CI`, `Waiting on you: approve merge`, `Deploying`, `Post-Deploy Check`), and only flip to `completed`/`done` once **every required gate in `.t3-project/instructions.md`'s Definition of Done** has passed — tests/CI, real-target proof, review, merge, and deployment + post-deploy verification (when applicable).
+   - **Strict Done Gate (Merged ≠ Done)**: Never mark a task `completed`/`done` in `board.md` or the native Tasks UI merely because implementation finished, a PR opened, or **even because its PR merged to `main`**. For any repo/project that deploys to live services, desktop apps, or user machines (per `.t3-project/instructions.md`), a merged fix queued for a later wave/fleet deploy belongs in `## Merged (Awaiting Deploy — Not Done Yet)` on `board.md` and stays **`in_progress`** in the native Tasks UI (e.g., `T1: Theme polish [Merged — awaiting deploy in D1]`) until it is actually deployed and verified live where the user runs it. Only tasks with zero deploy step (pure internal refactors/docs/tests, `Deploy: N/A`, or once live deploy succeeds) may move to `## Done` and `completed`/`done`.
 
 ---
 
@@ -129,7 +129,7 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
 When T3 Code wakes this thread because one or more delegates finished:
 
 1. **Harvest results & advance stage honestly**:
-   - Update `board.md` to the task's **actual next lifecycle stage** (`Verifying`, `In Review`, `Fixing CI/Review`, `Ready for Review / Waiting on You`, `Deploying`, `Post-Deploy Check`, or `Done`) and release its owned paths once code changes settle. **Never mark a task `Done` just because a worker finished coding or opened a PR** if verification, review, CI, merge, or deployment remain.
+   - Update `board.md` to the task's **actual next lifecycle stage** (`Verifying`, `In Review`, `Fixing CI/Review`, `Ready for Review / Waiting on You`, `Merged (Awaiting Deploy — Not Done Yet)`, `Deploying`, `Post-Deploy Check`, or `Done`) and release its owned paths once code changes settle. **Never mark a task `Done` just because a worker finished coding, opened a PR, or merged to `main`** if verification, review, CI, or live deployment remain.
    - **Sync the native Tasks UI immediately** (Section 5a) so T3 Code reflects the new stage and PR link in real time.
    - Fold any newly discovered decisions or pitfalls into `.t3-project/memory.md` (keep `memory.md` concise and prune superseded entries).
 2. **Unblock queued work immediately**:
@@ -152,11 +152,12 @@ When T3 Code wakes this thread because one or more delegates finished:
      - Merge-conflict hotspots on shared files
      - Missing requirements, unverified claims, or edge cases from the original request
    - Log real gaps on `board.md` under **Open Gaps**. Dispatch fixes immediately if clearly within scope, or escalate under **Waiting on you** if a product decision is needed.
-5. **Merge, Deployment & Post-Deploy Verification (True Completion)**:
+5. **Merge, Deployment & Post-Deploy Verification (Merged ≠ Done)**:
    - Check `.t3-project/instructions.md`'s **Definition of Done** before moving any task to `Done`:
-     - **Awaiting user merge/approval**: Keep the task in `Ready for Review` / `Waiting on You` on `board.md` and `pending` in the native Tasks UI (e.g., `[Waiting on you: approve merge — PR #142]`) — **never** `completed`/`done`.
-     - **Merged, deploy required**: Keep the task in `Working` on `board.md` and `in_progress` in the native Tasks UI with stage `Deploying` -> `Post-Deploy Check` until deployment finishes and live smoke/verification checks pass. If deployment requires manual user action, set it to `pending` as `[Waiting on you: deploy & verify live — PR #142]` until confirmed.
-     - **All gates satisfied** (including deploy + live check if applicable, or merge/requested deliverable when `Deploy: N/A` or PR-only): Move the task to `Done (Fully Verified & Shipped)` in `board.md` with its exact verification + deploy evidence, and mark it `completed`/`done` in the native Tasks UI.
+     - **Awaiting user merge/approval**: Keep the task in `Ready for Review (Not Done Yet)` / `Waiting on You` on `board.md` and `pending` in the native Tasks UI (e.g., `[Waiting on you: approve merge — PR #142]`) — **never** `completed`/`done`.
+     - **Merged, queued for a later wave/release deploy**: Move the task to **`## Merged (Awaiting Deploy — Not Done Yet)`** on `board.md` (linking the queued deploy task/wave, e.g., `D1`) and keep its native Tasks UI item **`in_progress`** (e.g., `T1: Theme polish [Merged — awaiting deploy in D1]`). **NEVER** move an undeployed task into `## Done` with a parenthetical like `(deploying in D1)` and **NEVER** mark its native Tasks item `done`/`completed`.
+     - **Actively deploying / post-deploy checking**: Track in `Working` / `Merged (Awaiting Deploy — Not Done Yet)` on `board.md` and `in_progress` in the native Tasks UI with stage `Deploying` -> `Post-Deploy Check` until deployment finishes and live smoke/verification checks pass where the user runs it. If deployment requires manual user action, set it to `pending` as `[Waiting on you: deploy & verify live — PR #142]` until confirmed.
+     - **All gates satisfied** (deployed & verified live where the user runs it, OR zero-deploy-step task such as pure internal refactors/docs/tests, `Deploy: N/A`, or explicitly PR-only): Move the task (and any batch tasks shipped by that deploy) to `Done (Fully Verified & Shipped)` in `board.md` with exact verification + live deploy evidence, and mark it `completed`/`done` in the native Tasks UI.
 
 ---
 
@@ -175,14 +176,15 @@ Whenever `board.md` changes — on bootstrap/resume, compaction recovery, dispat
 | `Queued` (waiting on dependency or hotspot) | `pending` | `T2: Webhook retries [Queued: waiting on T1]` |
 | `Working` (`Implementing`, `Verifying`, `In Review`, `Fixing CI/Review`, `Deploying`, `Post-Deploy Check`) | `in_progress` | `T1: Tax rounding fix [In Review — PR #142]` |
 | `Ready for Review` or `Waiting on You` (needs decision, merge approval, or manual deploy) | `pending` (**NEVER** `completed`/`done`) | `T1: Tax rounding fix [Waiting on you: approve merge — PR #142]` |
-| `Done` (all Definition of Done gates passed) | `completed` / `done` | `T1: Tax rounding fix [Verified & Deployed — PR #142]` |
+| `Merged (Awaiting Deploy — Not Done Yet)` (PR merged to `main`, queued for wave/fleet deploy) | `in_progress` (**NEVER** `completed`/`done`) | `T1: Theme polish [Merged — awaiting deploy in D1]` |
+| `Done` (all Definition of Done gates passed, live where user runs it or `Deploy: N/A`) | `completed` / `done` | `T1: Theme polish [Verified & Deployed — PR #142]` |
 | Canceled / Superseded | Remove (or `skipped` if supported) | _(note cancellation in `board.md` if relevant)_ |
 
 - **Every-turn invariant**: Never end a turn where task state changed without updating **both** `board.md` and the native Tasks UI.
 - **Hygiene rules**:
-  1. **Never mark a task `completed`/`done` prematurely**: coding done != done, PR opened != done, and PR merged != done if deployment/post-deploy verification is still pending.
-  2. **Refresh the stage tag on every transition**: update `Implementing` -> `Verifying / In Review` -> `Waiting on you: approve merge` -> `Deploying / Post-Deploy Check` -> `Verified & Deployed` in real time.
-  3. **Respect tool caps & keep it scannable**: keep all open tasks plus the current batch's recently completed tasks in the native Tasks UI; past ~10–12 items (or a tool's cap), prune the oldest completed items from the native UI while keeping full history in `board.md`.
+  1. **Merged ≠ Done — never mark a task `completed`/`done` prematurely**: coding done != done, PR opened != done, and **PR merged to `main` != done** whenever deployment/post-deploy verification is still pending (even if queued in a later wave/deploy task like `D1`). Never put undeployed items under `## Done` with parenthetical qualifiers like `(deploying in D1)`.
+  2. **Refresh the stage tag on every transition**: update `Implementing` -> `Verifying / In Review` -> `Waiting on you: approve merge` -> `Merged — awaiting deploy` -> `Deploying / Post-Deploy Check` -> `Verified & Deployed` in real time.
+  3. **Respect tool caps & keep it scannable**: keep all open tasks (including `Merged (Awaiting Deploy)`) plus the current batch's recently completed tasks in the native Tasks UI; past ~10–12 items (or a tool's cap), prune the oldest completed items from the native UI while keeping full history in `board.md`.
   4. **Include batch verification**: represent active multi-task **Integration & Gap Checks** as their own `in_progress` item (`Gap Check: T1–T3 [Running]`) until settled.
 
 ### 5b. Chat Digest
@@ -190,11 +192,11 @@ Whenever `board.md` changes — on bootstrap/resume, compaction recovery, dispat
 Keep updates crisp and scannable — never dump raw worker logs. When a batch starts, updates, or settles, post a compact digest mirroring `board.md` and the native Tasks UI:
 
 - **Waiting on you** (decisions, merge/deploy approvals, blockers — always first)
-- **Deploying / Post-Deploy Check** (merged PRs still deploying or awaiting live verification)
+- **Merged — awaiting deploy / Deploying** (merged PRs not yet live for the user, plus active deploy/smoke checks)
 - **Ready for review** (PR links + 1-line summary + test/real-target proof status + next gate)
 - **Working** (active workers + stage + owned packages/paths)
 - **Queued** (waiting tasks + what they're waiting on)
 - **Open gaps** (anything caught by reconciliation or review)
-- **Recently completed** (only items that cleared every Definition of Done gate, noting verification + deploy status)
+- **Recently completed** (only items that cleared every Definition of Done gate — live for the user or `Deploy: N/A` — noting verification + deploy status)
 
 When mentioning any T3 thread in your reply, always use its `link` verbatim.
