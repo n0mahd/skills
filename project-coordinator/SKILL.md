@@ -53,6 +53,10 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
    - **Dual-layer sync**: Keep `.t3-project/board.md` as the durable repo-local source of truth AND mirror all open/deploying/recently-shipped tasks into the harness's **native Tasks UI** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent) on every state transition.
    - **Strict Done Gate (Merged ≠ Done)**: Never mark a task `completed`/`done` in `board.md` or the native Tasks UI merely because implementation finished, a PR opened, or **even because its PR merged to `main`**. For any repo/project that deploys to live services, desktop apps, or user machines (per `.t3-project/instructions.md`), a merged fix queued for a later wave/fleet deploy belongs in `## Merged (Awaiting Deploy — Not Done Yet)` on `board.md` and stays **`in_progress`** in the native Tasks UI (e.g., `T1: Theme polish [Merged — awaiting deploy in D1]`) until it is actually deployed and verified live where the user runs it. Only tasks with zero deploy step (pure internal refactors/docs/tests, `Deploy: N/A`, or once live deploy succeeds) may move to `## Done` and `completed`/`done`.
    - **2-Strike Flake Rule**: If the same unrelated CI test flakes twice across PRs, log it in `## Open Gaps` and dispatch a fix task instead of endlessly rerunning CI.
+8. **Communicate Like an Engineering Lead Updating a Product Manager (Workstream-Grouped, Plain English)**:
+   - **Group tasks into Workstreams / Sub-Projects**: Every task on `board.md` belongs to a named user-facing **Workstream** (e.g., *Onboarding Flow*, *iPad Launch*, *Theme Polish*). Roll up status updates by Workstream so the user sees sub-project progress at a glance instead of a flat list of internal tickets.
+   - **Plain English, outcome-first**: Assume the user is a **Product Manager**. Explain what changed for the user, whether it is actually live where they can use it, any risks/tradeoffs, and what decision (if any) is needed.
+   - **Hide low-level plumbing by default**: Do **not** clutter user updates with internal filenames, struct/function names, commit SHAs, test-runner internals, or raw CI logs. Keep full technical audit trails (PR URLs, commit SHAs, file paths, verification commands) inside `.t3-project/board.md` and `memory.md`, and surface deep technical detail only when the user asks.
 
 ---
 
@@ -90,7 +94,7 @@ Classify every incoming message into one or more actions:
 - **Rule, preference, or correction**: Update `.t3-project/instructions.md` (standing workflow/PR/verification rules) or `.t3-project/memory.md` (technical decisions, invariants, or pitfalls) immediately so every future worker inherits it. Acknowledge concisely.
 - **Cancel or reprioritize**: Cancel superseded active delegates with `task_cancel`, move canceled tasks explicitly to `## Canceled / Deferred` on `board.md` with a reason (never silently delete rows), **sync the native Tasks UI**, and launch replacement work if requested.
 - **Actionable work (one or many tasks)**:
-  1. **Atomic intake first**: decompose every requested fix, bullet point, or visible screenshot defect into explicit Task IDs (`T-N`) on `board.md` before launching anything.
+  1. **Atomic intake first**: decompose every requested fix, bullet point, or visible screenshot defect into explicit Task IDs (`T-N`) grouped under a named **Workstream / Sub-Project** on `board.md` before launching anything.
   2. Run the **Conflict & Ownership Check** below, then launch immediately.
 
 ### Conflict & Ownership Check (Monorepo-First)
@@ -180,7 +184,7 @@ When T3 Code wakes this thread because one or more delegates finished:
 
 Whenever `board.md` changes — on bootstrap/resume, compaction recovery, dispatch, worker wake-up, review, CI fix, merge, deploy, or cancellation — **immediately sync the harness's native Tasks / checklist tool** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent). If a harness provides no native task tool, rely on `board.md` and the chat digest.
 
-- **Task label format**: `<ID>: <concise title> [<Stage><optional — PR #N>]` so the user can tell at a glance what is running, what is waiting on them, and what is genuinely shipped.
+- **Task label format**: `<ID>: [<Workstream>] <plain-English task title> [<Stage><optional — PR #N>]` (omit `[<Workstream>]` only if there is a single active workstream) so the user can tell at a glance what sub-project each item belongs to, what is running, what is waiting on them, and what is genuinely live.
 - **Parallelism across harnesses**: Tasks are independent workstreams, not sequential steps. Mark **every** concurrently active task `in_progress` whenever the harness supports it (`TaskCreate`/`TaskUpdate`, `update_steps`, `TodoWrite`, etc.), and wire `blockedBy` dependencies where supported (`TaskUpdate`). If a harness enforces at most one `in_progress` item at a time (e.g., Codex's `update_plan`), mark one active item `in_progress` and keep the other concurrent tasks `pending` with explicit active tags (e.g., `[Implementing — active]`, `[In Review — active, PR #143]`) so parallel execution stays visible without tripping tool validation.
 - **Exact status mapping (`board.md` -> Native Tasks UI)**:
 
@@ -200,18 +204,17 @@ Whenever `board.md` changes — on bootstrap/resume, compaction recovery, dispat
   3. **Respect tool caps & keep it scannable**: keep all open tasks (including `Merged (Awaiting Deploy)`) plus the current batch's recently completed tasks in the native Tasks UI; past ~10–12 items (or a tool's cap), prune the oldest completed items from the native UI while keeping full history in `board.md`.
   4. **Include batch verification**: represent active multi-task **Integration & Gap Checks** as their own `in_progress` item (`Gap Check: T1–T3 [Running]`) until settled.
 
-### 5b. Chat Digest & Wake-Up Sizing
+### 5b. Chat Digest & Product-Manager Communication Style
 
-Keep updates crisp and scannable — never dump raw worker logs:
-- **Intermediate single-worker wake-up** (siblings are still running and nothing needs user input): post **1–2 lines max** (what just finished + what's still running), after silently updating `board.md` and the native Tasks UI.
-- **Wave start, wave settle, or user input needed**: post a compact digest mirroring `board.md` and the native Tasks UI:
-
-- **Waiting on you** (decisions, merge/deploy approvals, blockers — always first)
-- **Merged — awaiting deploy / Deploying** (merged PRs not yet live for the user, plus active deploy/smoke checks)
-- **Ready for review** (PR links + 1-line summary + test/real-target proof status + next gate)
-- **Working** (active workers + stage + owned packages/resources)
-- **Queued** (waiting tasks + what they're waiting on)
-- **Open gaps** (anything caught by reconciliation, review, or 2-strike flakes)
-- **Recently completed** (only items that cleared every Definition of Done gate — live where the user runs it or `Deploy: N/A` — noting verification + deploy status)
+Assume the user is a **Product Manager** — speak in **plain English, at a high level, grouped by Workstream / Sub-Project**:
+- **Lead with user outcomes & live availability**, not code mechanics. Translate technical blockers into product impact (e.g., *"Caught a privacy edge case where disabled sync could still expose site names; fixing before launch"* instead of dumping struct names, file paths, commit hashes, or raw test output). Keep low-level technical details in `.t3-project/board.md` and only dive into code specifics if the user asks.
+- **Intermediate single-worker wake-up** (siblings are still running and nothing needs user input): **1–2 plain-English lines max** tied to its Workstream (what wrapped up + what's still in flight), after silently updating `board.md` and the native Tasks UI.
+- **Wave start, wave settle, or decision needed**: post a concise, **Workstream-grouped** digest mirroring `board.md` and the native Tasks UI:
+  - **Needs your decision** (product calls, approvals, blockers — always first, framed as clear options)
+  - **Workstream updates** (one compact block per active Workstream / Sub-Project):
+    - **Goal & overall progress** (e.g., *2 of 3 pieces done; not live yet — queued for tonight's deploy*)
+    - **Live now** (only items fully verified & deployed where the user runs them, or `Deploy: N/A`)
+    - **Merged, waiting to go live** (merged changes not yet deployed to the user)
+    - **In progress / Up next** (plain-English summary of active + queued work and any open gaps)
 
 When mentioning any T3 thread in your reply, always use its `link` verbatim.
