@@ -1,13 +1,13 @@
 # Project Board
 
 > Live coordination board maintained by the Project Coordinator.
-> INVARIANT: After every edit here, sync the harness's native Tasks UI (mark parallel active tasks `in_progress`, or `[Stage — active]` if limited to one). **Merged ≠ Done**: keep merged changes awaiting deploy in `## Merged (Awaiting Deploy — Not Done Yet)` and `in_progress` in the Tasks UI — NEVER move to `## Done` or mark `done` until deployed and verified live (or `Deploy: N/A`).
+> INVARIANT: Every user ask gets a Task ID here before dispatch. Never drop an open Task ID — it may exit only to `## Done` (verified & live-deployed, or `Deploy: N/A`) or `## Canceled / Deferred` (with reason). **Merged ≠ Done**: keep merged changes awaiting deploy in `## Merged (Awaiting Deploy — Not Done Yet)` and `in_progress` in the native Tasks UI. Sync the native Tasks UI after every edit.
 
 ## Waiting on You
 _Nothing currently blocked on user input._
 
 ## Working (Active Ownership & Deployment)
-| ID | Task | Stage | Owned Paths / Packages | Branch / PR | Delegate / Thread | Notes |
+| ID | Task | Stage | Owned Paths / Resources | Branch / PR | Delegate / Thread | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 
 ## Ready for Review (Not Done Yet)
@@ -19,12 +19,16 @@ _Nothing currently blocked on user input._
 | :--- | :--- | :--- | :--- | :--- |
 
 ## Queued (Sequenced / Blocked)
-| ID | Task | Target Paths | Blocked By | Reason |
+| ID | Task | Target Paths / Resources | Blocked By | Reason |
 | :--- | :--- | :--- | :--- | :--- |
 
 ## Open Gaps
 _No cross-task gaps logged._
 
-## Done (Fully Verified & Shipped)
+## Canceled / Deferred (Explicit Exit Only)
+| ID | Task | Disposition | Reason | Date |
+| :--- | :--- | :--- | :--- | :--- |
+
+## Done (Fully Verified & Shipped — keep last ~10–15, archive older to archive.md)
 | ID | Task | PR / Commit | Verification & Deploy Status | Completed |
 | :--- | :--- | :--- | :--- | :--- |

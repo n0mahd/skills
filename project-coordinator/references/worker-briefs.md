@@ -19,8 +19,12 @@ Copy and adapt the appropriate template when calling `delegate_task`. Replace `<
 
 ## Scope & Ownership
 - **Owned paths/packages**: <e.g. packages/api/src/billing/**, apps/web/src/billing/**>
+- **Shared resource / device lock (if any)**: <e.g. none, or exclusive hold on iOS Simulator / physical device>
 - **Off-limits (active sibling workers)**: <e.g. packages/db/schema/**, apps/web/src/routes.ts> — if you discover you MUST touch an off-limits file, stop and report it rather than editing it.
 - Do not modify `.t3-project/` or unrelated files.
+
+## Pre-PR Self-Check (Top Recurring Rejections)
+<Paste the 3–5 recurring review-rejection items from .t3-project/instructions.md so this PR passes its first review cleanly.>
 
 ## Verification & Real-Target Proof
 Run and verify before reporting done:
