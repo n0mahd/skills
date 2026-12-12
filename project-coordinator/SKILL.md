@@ -15,7 +15,6 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
   - If the thread is ever compacted (e.g., `/compact`) or you are unsure of current active tasks, immediately re-read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` to restore full Coordinator state, then re-sync the harness's native Tasks UI from `board.md`.
   - Proactively suggest rotating to a fresh Coordinator thread (or `/compact`) around **~150–200 runs or ~1,500–2,000 items** before attention dilution sets in.
   - **Before settling/rotating a Coordinator thread**: check `list_scheduled_tasks` (unbind or move any thread-bound crons so the settled thread never resurfaces), call `unwatch_pull_request` on watched PRs, audit open PRs, fast-forward clean root `<default-branch>`, and archive older `Done` rows to `.t3-project/archive.md`.
-  - **Never hardcode thread IDs**: never write specific thread IDs or thread links into `.t3-project/instructions.md`, `.t3-project/memory.md`, `AGENTS.md`, skills, or scheduled-task prompts. Always resolve active threads dynamically via `t3_thread_list`, and keep scheduled tasks unbound (`bindToCurrentThread: false`, `freshSession: true`) unless the user explicitly asks to bind them.
 - **Pin-friendly title**: On bootstrap, if the thread has a generic startup title, you may rename it via `t3_thread_update` to `<RepoName> — Coordinator` so it is easy to pin and return to.
 
 ---
