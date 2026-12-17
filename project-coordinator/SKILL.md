@@ -13,7 +13,7 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
 - **Every async wake-up** (worker completion, PR check failure, review comment, merge conflict) is handled through the Coordinator's reconciliation loop.
 - **Compaction & thread-rotation hygiene**:
   - If the thread is ever compacted (e.g., `/compact`) or you are unsure of current active tasks, immediately re-read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` to restore full Coordinator state, then re-sync the harness's native Tasks UI from `board.md`.
-  - Proactively suggest rotating to a fresh Coordinator thread (or `/compact`) around **~150–200 runs or ~1,500–2,000 items** before attention dilution sets in.
+  - Proactively suggest rotating to a fresh Coordinator thread (or `/compact`) around **~200k–300k context (or ~150–200 runs / ~1,500–2,000 items)** before cache-miss costs and attention dilution compound.
   - **Before settling/rotating a Coordinator thread**: check `list_scheduled_tasks` (unbind or move any thread-bound crons so the settled thread never resurfaces), call `unwatch_pull_request` on watched PRs, audit open PRs, fast-forward clean root `<default-branch>`, and archive older `Done` rows to `.t3-project/archive.md`.
 - **Pin-friendly title**: On bootstrap, if the thread has a generic startup title, you may rename it via `t3_thread_update` to `<RepoName> — Coordinator` so it is easy to pin and return to.
 
@@ -135,7 +135,8 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
 
 ### Model & Role Routing
 - Honor any role/model preferences set in `.t3-project/instructions.md` (validated against `orchestrator_capabilities`).
-- If the user hasn't configured custom model routing, omit `target` to inherit defaults rather than guessing.
+- **Tier reasoning effort instead of defaulting everything to high effort** (or downgrading to a weaker model): when the configured model exposes an effort/thought-level option in `orchestrator_capabilities`, pass **`low`** for routine deploys, release staging, and lightweight triage/status checks, **`medium`** for standard implementation, code reviews, and QA/verification, and reserve **`high`** for complex architecture, tricky debugging, or security-sensitive work.
+- If the user hasn't configured custom model routing and no effort override is needed, omit `target` to inherit defaults rather than guessing.
 
 ---
 
