@@ -76,9 +76,17 @@ Before finalizing any proposed stack, toolchain, or host setup, actively try to 
 
 ---
 
-## Step 4: Verify Outcomes & Report Delta
+## Step 4: Verify Outcomes, Report Delta & Share Visual Chart
 
 Before finishing:
-1. Re-measure disk usage, worktree counts, build/check wall-time, or RSS for every change you applied.
-2. Report a concise **Before → After** table plus any parked future phases so the user can adopt them incrementally.
-3. Flag any unrelated RAM/disk hogs spotted during Step 1 (e.g., idle browser renderers or old toolchain versions) without killing active user processes unasked.
+1. Re-measure disk usage, worktree counts, build/check wall-time, and per-agent RSS for every change you applied.
+2. Compute the **effective parallel-agent capacity** before and after from real measurements (transparently showing the formula: `min(disk_budget / disk_per_worktree, ram_budget / active_ram_per_agent)`, both for actual measured changes and projected next-phase stack upgrades when applicable).
+3. Generate and share a **self-contained HTML visual chart** (inline SVG/CSS, zero external CDN dependencies) comparing **Before vs. After**:
+   - Parallel agent / worktree capacity (headroom before hitting RAM or disk ceilings)
+   - Worktree disk footprint (total & per-worktree)
+   - Per-agent active RAM and check loop duration (measured or projected, clearly labeled)
+   Show it directly using the harness's HTML preview/render tool if available, or publish/provide the standalone `.html` file so the user can inspect the improvement visually.
+4. Report a concise **Before → After** table plus any parked future phases so the user can adopt them incrementally.
+5. Flag any unrelated RAM/disk hogs spotted during Step 1 (e.g., idle browser renderers or old toolchain versions) without killing active user processes unasked.
+
+**Completion criterion:** Measured deltas are verified, the Before → After parallel-agent capacity HTML chart is rendered/shared, and every projected vs. measured figure is explicitly labeled.
