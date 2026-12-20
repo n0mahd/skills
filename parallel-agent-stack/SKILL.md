@@ -81,11 +81,10 @@ Before finalizing any proposed stack, toolchain, or host setup, actively try to 
 Before finishing:
 1. Re-measure disk usage, worktree counts, build/check wall-time, and per-agent RSS for every change you applied.
 2. Compute the **effective parallel-agent capacity** before and after from real measurements (transparently showing the formula: `min(disk_budget / disk_per_worktree, ram_budget / active_ram_per_agent)`, both for actual measured changes and projected next-phase stack upgrades when applicable).
-3. Generate and share a **self-contained HTML visual chart** (inline SVG/CSS, zero external CDN dependencies) comparing **Before vs. After**:
-   - Parallel agent / worktree capacity (headroom before hitting RAM or disk ceilings)
-   - Worktree disk footprint (total & per-worktree)
-   - Per-agent active RAM and check loop duration (measured or projected, clearly labeled)
-   Show it directly using the harness's HTML preview/render tool if available, or publish/provide the standalone `.html` file so the user can inspect the improvement visually.
+3. Generate and share a **self-contained HTML visual report** (inline SVG/CSS, zero external CDN dependencies) comparing **Before vs. After** across both:
+   - **Gains by component / replacement** — side-by-side Before vs. After bar charts + breakdown table for every swapped step or runtime component (e.g., Install, Format, Typecheck/Vet, Lint, Static Analysis, Build, Unit Tests, Per-Worktree Disk, Daemon RSS, Desktop Background RSS) showing both **wall-time** and **peak RAM / disk** deltas with the exact old → new tool named on each row.
+   - **Parallel agent / worktree capacity ceiling** — how many concurrent agents fit cleanly in the machine's RAM and disk budget before vs. after.
+   Show it directly using the harness's HTML preview/render tool if available, or publish/provide the standalone `.html` file so the user can inspect every gain visually.
 4. Report a concise **Before → After** table plus any parked future phases so the user can adopt them incrementally.
 5. Flag any unrelated RAM/disk hogs spotted during Step 1 (e.g., idle browser renderers or old toolchain versions) without killing active user processes unasked.
 
