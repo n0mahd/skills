@@ -7,8 +7,10 @@
 <One-line description of what this project / stream of work is optimizing for.>
 
 ## Repository, Delivery Mode & Topology
-- **Default branch**: `main` (remote: `origin`)
-- **Delivery mode**: `<pr-auto-merge-when-verified | pr-user-approval | local-ff-merge>`
+- **Workspace topology**: `<single-repo | multi-repo-container>`
+- **Default branch**: `main` (remote: `origin`; for `multi-repo-container`, list each child repo, branch, and upstream remote below)
+- **Delivery mode**: `<pr-auto-merge-when-verified | pr-user-approval | local-ff-merge | upstream-pr>`
+- **Reporting style**: `<pm-plain-english | technical-concise>` *(default: `pm-plain-english` — plain English grouped by Workstream, zero SHAs/IDs/file paths; use `technical-concise` only for low-level kernel/hardware bring-up)*
 - **Machine topology**:
   - Coordinator / build host: `<e.g. build-server (headless)>`
   - Live user UI / deploy targets: `<e.g. laptop desktop, production host, physical device — never confuse headless coordinator host with user's live machine>`
@@ -49,7 +51,7 @@ A task is marked **Done** (in `board.md` and the native Tasks UI) ONLY after all
 - [ ] Deployed & post-deploy verified where the user runs it: `<deploy workflow / smoke check command, or "N/A — no deploy step">`
 
 ## Autonomy & Approval Gates
-- **Auto-start**: Launch non-conflicting workstreams immediately.
+- **Auto-start**: Launch non-conflicting workstreams immediately. Do not re-confirm actions explicitly requested in the user's message (update this section immediately whenever the user lifts or adds a gate).
 - **Ask user first before**:
   - `<Merging PRs — remove if delivery mode is pr-auto-merge-when-verified or local-ff-merge>`
   - Force-pushing or rewriting published git history

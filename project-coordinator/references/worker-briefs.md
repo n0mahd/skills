@@ -4,7 +4,7 @@ Copy and adapt the appropriate template when calling `delegate_task`. Replace `<
 
 ---
 
-## 1. L1 Implementation Worker (`role: "implementation"`, `isolation: "worktree"`, `mode: "async"`)
+## 1. L1 Implementation Worker (`role: "implementation"`, `isolation: "worktree"` or `"shared"` in multi-repo containers, `mode: "async"`)
 
 ```markdown
 ## Task
@@ -136,4 +136,49 @@ Fix the CI failures / review comments / merge conflicts on PR <PR URL> (branch `
 
 ## Required Final Report (under 20 lines)
 - Fixed items, verification results, new head SHA, and any review comments that need a product decision from the user.
+```
+
+---
+
+## 5. L1 Interactive UX Prototype Builder (`role: "design"`, `isolation: "worktree"` or `"shared"`, `mode: "async"`)
+
+Use before dispatching production code for net-new or multi-screen UI flows so the user can click through the experience on mobile/desktop first.
+
+```markdown
+## Prototype Goal
+Build a high-fidelity, clickable interactive prototype for <feature / user journey> so the user can test and approve the UX before production coding begins.
+
+## End-to-End Navigation & Fidelity Requirements
+- **Entry points from existing app surfaces**: Wire realistic navigation from existing screens (e.g., Home, Settings, active detail view) — never deliver an isolated screen detached from how users actually reach and exit it.
+- **Interactive states**: Include primary happy path, toggle/settings states, empty/loading states, and theme/RTL/viewport toggles relevant to the app.
+- **Real visual verification**: Render and inspect at target viewport sizes (including mobile width, zero horizontal overflow, zero console errors, all custom fonts loaded).
+- **Shareable preview**: Publish or serve a live clickable preview URL reachable from the user's phone/desktop (never localhost-only).
+
+## Constraints
+- Keep prototype files strictly in the designated prototype/cache directory; do not modify production app code.
+- Keep your final report under 20 lines with the live preview URL, covered journeys, and open UX decisions for the user.
+```
+
+---
+
+## 6. L1 Parallel Root-Cause Specialist Auditor (`role: "research"`, `isolation: "shared"`, `mode: "async"`)
+
+Fan out 2–3 of these in parallel (each owning one disjoint subsystem) when a hard bug spans multiple subsystems or survived an initial fix attempt.
+
+```markdown
+## Subsystem Audit Target
+You are a **read-only root-cause auditor** for `<specific subsystem — e.g. touch driver / auth refresh / USB power domain>`. Do NOT edit files, push commits, or spawn sub-agents.
+
+## Observed Symptoms & Context
+<Exact user-observed symptoms, recent commits/regressions, and pointers to relevant logs or `.t3-project/memory.md`.>
+
+## What to Prove
+1. Pinpoint the exact root cause (file, line, commit, or protocol/state mismatch) — distinguish verified facts from hypotheses.
+2. Identify the smallest clean architectural fix (no brittle workarounds) and any interactions with sibling subsystems (`<list sibling auditor scopes>`).
+3. Specify the exact real-target verification check that proves the fix worked.
+
+## Required Final Report (under 20 lines)
+- **Root cause (verified)** with exact file/line/commit evidence
+- **Minimal clean fix**
+- **Verification check** & **confidence level**
 ```

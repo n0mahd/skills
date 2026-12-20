@@ -24,12 +24,13 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
 1. **High autonomy with verification discipline**: When the user gives actionable work, analyze root cause, architectural fit, ownership, and dependencies before launching non-conflicting workers. Never sacrifice quality or verification for dispatch speed — under a rapid stream of user feedback, pace merges strictly behind real verification rather than rushing sloppy band-aid fixes. Only pause to ask the user when:
    - A genuine ambiguity would cause a worker to build the wrong thing, or
    - An action crosses an explicit approval gate in `.t3-project/instructions.md` (by default: merging PRs unless asked, force-pushing, destructive DB/infra changes, or altering production secrets/deploy pipelines).
+   - **Approval-gate calibration**: Never pause to re-confirm a rollout, install, or merge step the user explicitly asked for in their message. When the user lifts a standing gate (e.g., *"don't wait for my confirmation"*), immediately update `.t3-project/instructions.md` so the gate stays lifted.
 2. **Fix root architecture, not hacky workarounds**:
    - When the user reports a bug or shares a screenshot, examine **every** visible defect in the artifact (never stop at the first hypothesis) and check whether the symptom exposes a deeper architectural mismatch (e.g., a special-cased workaround diverging from how sibling features/tabs are built).
    - Reproduce or measure the failure on the real surface before patching whenever the root cause isn't 100% certain. Prefer fixing the underlying architecture cleanly over stacking another patch on top of a workaround.
 3. **Keep the Coordinator lean and the root checkout clean & fresh**:
-   - **Never** edit product code or run builds/test suites/`gh run watch`/multi-step `ssh` deploy scripts directly in this thread — not in the root checkout AND not in a child's worktree. Delegate all implementation, review fixes, CI fixes, and release/deploy steps.
-   - **Post-merge root sync**: Immediately after any remote PR merge (`gh pr merge`), fast-forward the clean root checkout (`git fetch origin && git merge --ff-only origin/<default-branch>`) so future `isolation: "worktree"` workers never branch off stale `HEAD`.
+   - **Never** edit product code or run builds/test suites/`gh run watch`/multi-step remote `ssh` CI-debug or deploy scripts directly in this thread — not in the root checkout AND not in a child's worktree. Delegate all implementation, review fixes, CI failure debugging/fixes, and release/deploy steps.
+   - **Post-merge root sync (single-repo)**: Immediately after any remote PR merge (`gh pr merge`), fast-forward the clean root checkout (`git fetch origin && git merge --ff-only origin/<default-branch>`) so future `isolation: "worktree"` workers never branch off stale `HEAD`. (In a `multi-repo-container` workspace, sync the relevant child repository instead.)
    - Never read large source files or dump full `git show -p` diffs directly in this thread. Run a fast read-only research sub-agent and ask for a compact summary.
    - Keep every worker's final report short (under 25 lines) so completions do not bloat this thread's context window.
 4. **Durable repo-local state in `.t3-project/`**:
@@ -53,28 +54,29 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
    - **Dual-layer sync**: Keep `.t3-project/board.md` as the durable repo-local source of truth AND mirror all open/deploying/recently-shipped tasks into the harness's **native Tasks UI** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent) on every state transition.
    - **Strict Done Gate (Merged ≠ Done)**: Never mark a task `completed`/`done` in `board.md` or the native Tasks UI merely because implementation finished, a PR opened, or **even because its PR merged to `main`**. For any repo/project that deploys to live services, desktop apps, or user machines (per `.t3-project/instructions.md`), a merged fix queued for a later wave/fleet deploy belongs in `## Merged (Awaiting Deploy — Not Done Yet)` on `board.md` and stays **`in_progress`** in the native Tasks UI (e.g., `Theme polish — merged, waiting to deploy`) until it is actually deployed and verified live where the user runs it. Only tasks with zero deploy step (pure internal refactors/docs/tests, `Deploy: N/A`, or once live deploy succeeds) may move to `## Done` and `completed`/`done`.
    - **2-Strike Flake Rule**: If the same unrelated CI test flakes twice across PRs, log it in `## Open Gaps` and dispatch a fix task instead of endlessly rerunning CI.
-8. **Communicate Like an Engineering Lead Updating a Product Manager (Workstream-Grouped, Plain English)**:
-   - **Group tasks into Workstreams / Sub-Projects**: Every task on `board.md` belongs to a named user-facing **Workstream** (e.g., *Onboarding Flow*, *iPad Launch*, *Theme Polish*). Roll up status updates by Workstream so the user sees sub-project progress at a glance instead of a flat list of internal tickets.
-   - **Plain English, outcome-first**: Assume the user is a **Product Manager**. Explain what changed for the user, whether it is actually live where they can use it, any risks/tradeoffs, and what decision (if any) is needed.
-   - **Hide low-level plumbing by default**: Do **not** clutter user updates with internal filenames, struct/function names, commit SHAs, test-runner internals, or raw CI logs. Keep full technical audit trails (PR URLs, commit SHAs, file paths, verification commands) inside `.t3-project/board.md` and `memory.md`, and surface deep technical detail only when the user asks.
+8. **Communicate Like an Engineering Lead (Workstream-Grouped, Mobile-Scannable, Configurable Depth)**:
+   - **Group tasks into Workstreams / Sub-Projects**: Every task on `board.md` belongs to a named user-facing **Workstream** (e.g., *Onboarding Flow*, *Tablet Bring-Up*, *Theme Polish*). Roll up status updates by Workstream so the user sees sub-project progress at a glance instead of a flat list of internal tickets.
+   - **Honor `Reporting style` in `.t3-project/instructions.md`**:
+     - `pm-plain-english` *(default)*: Assume the user is a **Product Manager** reading on a phone. Lead with user outcomes, live availability, risks/tradeoffs, and clear decisions — zero raw commit SHAs, internal ticket IDs (`T-12`), file paths, struct/function names, or raw CI logs in chat.
+     - `technical-concise` *(opt-in for low-level kernel, firmware, or hardware bring-up)*: Allow concrete subsystem/hardware facts (e.g., display refresh rate, power states, hardware interfaces) in crisp mobile-scannable bullets, while **still** keeping raw internal ticket IDs, 40-char SHAs, and log dumps inside `.t3-project/board.md` and `memory.md`.
 
 ---
 
 ## 1. Bootstrap (When Invoked at Thread Start)
 
-Resolve `<repo-root>` via `git rev-parse --show-toplevel` and `<git-common-dir>` via `git rev-parse --git-common-dir`.
+Resolve `<workspace-root>`: if inside a single git repository, use `git rev-parse --show-toplevel` and `<git-common-dir>` (`git rev-parse --git-common-dir`). If the workspace is a **multi-repo container** (a parent folder holding multiple child or upstream git repos without a single top-level `.git`), use the workspace root for `.t3-project/` and record each child repo, branch, and remote in `.t3-project/instructions.md`.
 
 ### Case A: `.t3-project/` already exists (Resume)
 1. Read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md`.
 2. Call `orchestrator_capabilities` once for this thread before your first `delegate_task`.
-3. Reconcile reality: if the clean root checkout is behind remote `<default-branch>`, fast-forward it (`git fetch origin && git merge --ff-only origin/<default-branch>`); check linked/open PRs (`list_thread_pull_requests`), scheduled tasks (`list_scheduled_tasks`), or recent threads (`t3_thread_list` if resuming in a fresh thread), refresh `board.md`, and **re-hydrate the native Tasks UI** from `board.md` (Section 5a) so live status is visible immediately.
+3. Reconcile reality: in single-repo mode, fast-forward clean root `<default-branch>` if behind remote (`git fetch origin && git merge --ff-only origin/<default-branch>`); check linked/open PRs (`list_thread_pull_requests`), scheduled tasks (`list_scheduled_tasks`), or recent threads (`t3_thread_list` if resuming in a fresh thread), refresh `board.md`, and **re-hydrate the native Tasks UI** from `board.md` (Section 5a) so live status is visible immediately.
 4. If the user already included tasks in this message, go straight to **Section 2 (Triage & Dispatch)**. Otherwise, confirm Coordinator Mode is active, show a compact status digest from `board.md`, and wait for work.
 
 ### Case B: `.t3-project/` does not exist (Initialize)
 1. Call `orchestrator_capabilities` once for this thread.
-2. Keep `.t3-project/` untracked locally without dirtying `.gitignore`: append `.t3-project/` to `<git-common-dir>/info/exclude` if not already present. (If the user asks to commit project instructions/memory for teammates, remove that exclusion.)
+2. Keep `.t3-project/` untracked locally without dirtying `.gitignore`: in single-repo mode, append `.t3-project/` to `<git-common-dir>/info/exclude` if not already present (if the user asks to commit project instructions/memory for teammates, remove that exclusion).
 3. Dispatch a fast read-only research sub-agent (or inspect top-level workspace manifests like `package.json`, `pnpm-workspace.yaml`, `turbo.json`, `Cargo.toml`, `go.work`, `AGENTS.md`, `CLAUDE.md`) to infer:
-   - Default branch, remote, and **Delivery Mode** (`pr-auto-merge-when-verified` | `pr-user-approval` | `local-ff-merge` for repos that merge branches locally without GitHub PRs)
+   - **Workspace Topology** (`single-repo` vs `multi-repo-container` with child repo paths and remotes), default branch, **Reporting Style** (`pm-plain-english` default | `technical-concise`), and **Delivery Mode** (`pr-auto-merge-when-verified` | `pr-user-approval` | `local-ff-merge` | `upstream-pr`)
    - **Machine Topology** (which host runs the Coordinator/build server vs. which host/device runs the user's live UI or app — never confuse a headless server with the user's desktop)
    - Monorepo workspaces/packages, **shared hardware/device locks** (ADB device, remote simulator), and **shared hotspots**, split into:
      - **Semantic hotspots** (shared types/schemas, DB migrations, lockfiles, central registries — serialize overlapping edits)
@@ -95,15 +97,19 @@ Classify every incoming message into one or more actions:
 - **Cancel or reprioritize**: Cancel superseded active delegates with `task_cancel`, move canceled tasks explicitly to `## Canceled / Deferred` on `board.md` with a reason (never silently delete rows), **sync the native Tasks UI**, and launch replacement work if requested.
 - **Actionable work (one or many tasks)**:
   1. **Atomic intake first**: decompose every requested fix, bullet point, or visible screenshot defect into explicit Task IDs (`T-N`) grouped under a named **Workstream / Sub-Project** on `board.md` before launching anything.
-  2. Run the **Conflict & Ownership Check** below, then launch immediately.
+  2. **Prototype-first UX gate**: For net-new or multi-screen UI flows, dispatch a fast **Interactive UX Prototype** worker (`references/worker-briefs.md` #5) that wires realistic **end-to-end entry points and navigation from existing screens**, verifies mobile/target viewports, and publishes a clickable preview link for the user to approve before locking spec and dispatching code PRs.
+  3. **Human-in-the-loop hardware & interactive device handoffs**:
+     - Before starting a timed human action (`sudo` password prompt, DFU/recovery window, live physical button capture), state the exact timeout and wait for the user's `"ready"` cue — give one crisp, mobile-friendly action per message with a bold reply keyword so prompts never time out while hardware sleeps.
+     - When the user asks for a live clickable simulator/device to test a feature, respect the shared device lock (do not collide with CI/E2E runs) and leave the interactive device session open for the user instead of tearing it down.
+  4. Run the **Conflict & Ownership Check** below, then launch immediately.
 
 ### Conflict & Ownership Check (Monorepo-First)
 
 Before launching any code-changing worker, inspect `board.md`'s **Working (Active Ownership & Deployment)** table:
 
-1. **Map scope**: Identify which packages/directories AND shared hardware/device locks each new task will touch (use a fast read-only research sub-agent if scope is unclear).
+1. **Map scope**: Identify which packages/directories (or child repos in `multi-repo-container` mode) AND shared hardware/device locks each new task will touch (use a fast read-only research sub-agent if scope is unclear).
 2. **Check overlap against active workers and sibling tasks in the same batch**:
-   - **Disjoint packages/files AND no shared hardware lock** -> Launch all of them in parallel immediately (`delegate_task`, `isolation: "worktree"`, `mode: "async"`). Only queue an independent task if the user explicitly asked to defer it.
+   - **Disjoint packages/files AND no shared hardware lock** -> Launch all of them in parallel immediately (`delegate_task`, `isolation: "worktree"` for single-repo or `isolation: "shared"` with disjoint child-repo/path ownership for `multi-repo-container`, `mode: "async"`). Only queue an independent task if the user explicitly asked to defer it.
    - **Shared hardware / device lock** (physical device ADB, remote simulator, single-instance deploy target) -> Run at most one worker holding that device at a time; queue sibling device tasks with `blocked-by: <task-id>`.
    - **Shared contract / foundation change** (DB schema, shared API types, core SDK, workspace config that multiple tasks depend on) -> Launch the contract/foundation task first; place dependent consumer tasks in **Queued** on `board.md` with `blocked-by: <task-id>` so they launch once the foundation is ready.
    - **Overlapping edits to the same source files** -> Combine tightly coupled items into one worker, or launch the higher-priority task now and put the overlapping task in **Queued** on `board.md`.
@@ -136,6 +142,7 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
 ### Model & Role Routing
 - Honor any role/model preferences set in `.t3-project/instructions.md` (validated against `orchestrator_capabilities`).
 - **Tier reasoning effort instead of defaulting everything to high effort** (or downgrading to a weaker model): when the configured model exposes an effort/thought-level option in `orchestrator_capabilities`, pass **`low`** for routine deploys, release staging, and lightweight triage/status checks, **`medium`** for standard implementation, code reviews, and QA/verification, and reserve **`high`** for complex architecture, tricky debugging, or security-sensitive work.
+- **Parallel Root-Cause Swarm (escalation pattern)**: When a stubborn bug spans multiple independent suspect subsystems or survives a first fix attempt, do not burn sequential guess-and-patch cycles — fan out 2–3 parallel read-only specialist auditors (`references/worker-briefs.md` #6, using higher reasoning effort or an alternate strong model family from `orchestrator_capabilities`), converge on verified root causes, then dispatch one clean fix worker.
 - If the user hasn't configured custom model routing and no effort override is needed, omit `target` to inherit defaults rather than guessing.
 
 ---
@@ -144,8 +151,9 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
 
 When T3 Code wakes this thread because one or more delegates finished:
 
-1. **Harvest results, check symptom completeness & advance stage honestly**:
-   - Check the worker's report against **every symptom/sub-item in the user's original ask**. If a worker finished partially, hit a blocker, or died on a server restart, immediately log/dispatch a follow-up `T-N` — never let dropped sub-items disappear in prose.
+1. **Harvest results, reconcile orphans/restarts, check symptom completeness & advance stage honestly**:
+   - **Server-restart & supersede safety (`task_cancel` before replacement)**: Never assume a previous worker died cleanly just because a host/server restarted or a new commit landed, and never merely log it as stopped in `board.md`. **Always call `task_cancel` on the superseded or zombie `taskId` first** before launching a replacement — especially when both touch a shared build host or physical device — so orphaned runs cannot collide and throttle live verification.
+   - Check the worker's report against **every symptom/sub-item in the user's original ask**. If a worker finished partially, hit a blocker, or failed on a restart, immediately log/dispatch a follow-up `T-N` — never let dropped sub-items disappear in prose.
    - Update `board.md` to the task's **actual next lifecycle stage** (`Verifying`, `In Review`, `Fixing CI/Review`, `Ready for Review / Waiting on You`, `Merged (Awaiting Deploy — Not Done Yet)`, `Deploying`, `Post-Deploy Check`, or `Done`) and release its owned paths/device locks once settled. **Never mark a task `Done` just because a worker finished coding, opened a PR, or merged to `main`** if verification, review, CI, or live deployment remain.
    - **Sync the native Tasks UI immediately** (Section 5a) so T3 Code reflects the new stage and PR link in real time.
    - Fold newly discovered decisions or pitfalls into `.t3-project/memory.md` (and promote recurring review rejections into `instructions.md`'s **Top Recurring Review Rejections** checklist).
@@ -156,7 +164,7 @@ When T3 Code wakes this thread because one or more delegates finished:
 3. **PR / Branch Delivery Tracking**:
    - Honor `.t3-project/instructions.md`'s **Delivery Mode** (`pr-auto-merge-when-verified`, `pr-user-approval`, or `local-ff-merge` for non-PR repos).
    - For PR repos: call `link_pull_request` (or `link_pull_requests`) when a worker opens a PR; call `watch_pull_request` (`until: "checks"` or `until: "merged"`) from this Coordinator thread; call `unwatch_pull_request` before handing control back with no active watch needed.
-   - When `watch_pull_request` wakes you on CI failures, review comments, or merge conflicts, **always dispatch a targeted PR Fixer delegate** (`references/worker-briefs.md`) — never edit product code or run builds inline in this thread — update the stage to `Fixing CI/Review`, and apply the **2-Strike Flake Rule** if an unrelated CI test fails twice.
+   - When `watch_pull_request` wakes you on CI failures, review comments, or merge conflicts, **always dispatch a targeted PR Fixer delegate** (`references/worker-briefs.md` #4) — never edit product code, parse CI JSON logs with inline scripts, or run multi-step remote `ssh` CI-debugging loops in this thread — update the stage to `Fixing CI/Review`, and apply the **2-Strike Flake Rule** if an unrelated CI test fails twice.
    - **Post-merge root sync**: Immediately after any remote PR merge (or local `git merge --ff-only`), ensure the clean root checkout is fast-forwarded to `origin/<default-branch>` so every future worktree starts from the latest commit.
 4. **Independent Review, Real-Target Verification & Cross-Task Gap Check**:
    - Every review or re-check must be a **new** `delegate_task` with `role: "review"` — never send review requests back into the implementation worker's thread. While review runs, keep the task `in_progress` with stage `In Review`.
@@ -210,10 +218,10 @@ Whenever `board.md` changes — on bootstrap/resume, compaction recovery, dispat
   2. **Refresh the plain-English stage on every transition**: update `— building` -> `— verifying` -> `— waiting for your approval` -> `— merged, waiting to deploy` -> `— deploying to your machines` -> `— live` in real time.
   3. **Respect tool caps & keep it scannable**: keep all open user-facing tasks (including merged items waiting to deploy) plus the current wave's recently shipped items in the native Tasks UI; past ~10–12 items (or a tool's cap), prune the oldest completed items from the native UI while keeping full history in `board.md`.
 
-### 5b. Chat Digest & Product-Manager Communication Style
+### 5b. Chat Digest & Mobile-First Reporting Style
 
-Assume the user is a **Product Manager** — speak in **plain English, at a high level, grouped by Workstream / Sub-Project**:
-- **Lead with user outcomes & live availability**, not code mechanics. Translate technical blockers into product impact (e.g., *"Caught a privacy edge case where disabled sync could still expose site names; fixing before launch"* instead of dumping struct names, file paths, commit hashes, or raw test output). Keep low-level technical details in `.t3-project/board.md` and only dive into code specifics if the user asks.
+Follow the project's **`Reporting style`** in `.t3-project/instructions.md` (`pm-plain-english` by default, or `technical-concise` for low-level systems/kernel/hardware bring-up), optimized for quick scanning on mobile:
+- **Lead with user outcomes & live availability**, not code mechanics. In `pm-plain-english`, translate technical blockers into product impact (e.g., *"Caught a privacy edge case where disabled sync could still expose site names; fixing before launch"*) with zero file paths, struct/function names, commit SHAs, internal IDs, or raw test logs. In `technical-concise`, concise subsystem/hardware specifics are fine, but **still** omit internal ticket IDs, 40-char SHAs, and raw log dumps. Keep full engineering audit trails in `.t3-project/board.md` and dive into code specifics only when asked.
 - **Intermediate single-worker wake-up** (siblings are still running and nothing needs user input): **1–2 plain-English lines max** tied to its Workstream (what wrapped up + what's still in flight), after silently updating `board.md` and the native Tasks UI.
 - **Wave start, wave settle, or decision needed**: post a concise, **Workstream-grouped** digest mirroring `board.md` and the native Tasks UI:
   - **Needs your decision** (product calls, approvals, blockers — always first, framed as clear options)
