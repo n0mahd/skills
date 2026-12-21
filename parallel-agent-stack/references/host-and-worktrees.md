@@ -39,13 +39,31 @@ Configure shared, content-addressed stores so 10 worktrees cost ~1× disk instea
   ```
   Set `SCCACHE_CACHE_SIZE` (e.g., `10G`–`20G`) in shell/environment config so the global cache stays bounded.
 
-## 3. Copy-on-Write (CoW) Clones
+## 3. Git Repack & GC Limits (Stop `git pack-objects` CPU/RAM Spikes)
+
+Parallel agents in shared worktrees create commits, branches, fetches, and harness checkpoints rapidly inside the shared `.git/objects` directory. Once loose objects cross Git's default `gc.auto` threshold (~6,700), background `git pack-objects` defaults to **`pack.threads = 0` (all CPU cores)** and **unlimited `pack.windowMemory`** — easily spiking to 90%+ CPU and 3–10+ GB RAM right while agents are working.
+
+Cap background repacking in `~/.gitconfig` (this never limits concurrent worktrees, `git status`, `git commit`, or parallel subagents — it only bounds background object compression):
+
+```ini
+[pack]
+    threads = 2
+    windowMemory = 256m
+    packSizeLimit = 256m
+[gc]
+    autoDetach = true
+```
+
+- **Tradeoff:** Rare background `git gc` / huge pushes take a few extra seconds on 2 cores (in the background, non-blocking) and packs can be ~5–10% larger on disk.
+- **Preventing giant repacks altogether:** Check `git count-objects -vH` when `.git` grows unexpectedly (gigabytes of loose objects usually mean large ignored/build blobs entered dangling commits or harness checkpoints), and optionally enable `git maintenance start` for lightweight incremental upkeep.
+
+## 4. Copy-on-Write (CoW) Clones
 
 On Btrfs, XFS (with reflink), ZFS, or APFS, copying a pre-warmed directory with reflinks takes milliseconds and near-zero extra disk until blocks diverge:
 - **Linux:** `cp -a --reflink=auto <src> <dst>` (and `alias cp='cp --reflink=auto'` in interactive shell rc).
 - **macOS (APFS):** `cp -c -R <src> <dst>`.
 
-## 4. Uncapped Worktree & Build-Cache Janitor
+## 5. Uncapped Worktree & Build-Cache Janitor
 
 Prefer letting agents spawn as many concurrent worktrees as needed while automatically reclaiming dead state in the background:
 
@@ -58,7 +76,7 @@ Prefer letting agents spawn as many concurrent worktrees as needed while automat
    - **No artificial active cap:** Keep active/parked unmerged workflows unlimited; reclaim only purely regenerable build directories (`target`, `desktop/target`, `test-output`, `.next`, `.turbo`, `node_modules/.cache`) inside idle (>12h) worktrees beyond the 2 newest per project.
    - **Prune metadata:** Run `git worktree prune` on each main repo and always verify with `--dry-run` before the first live run.
 
-## 5. RAM Triage Checklist
+## 6. RAM Triage Checklist
 
 When a dev machine swaps during multi-agent runs, verify *what* holds RSS before blaming the language or harness:
 - **Headless / automated browsers:** Stale Chromium/Playwright renderer processes routinely consume 500 MB–1 GB *each*.

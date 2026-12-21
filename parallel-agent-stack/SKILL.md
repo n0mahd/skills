@@ -20,7 +20,7 @@ Maximize parallel-agent **density** — how many concurrent agents and worktrees
 Inspect the machine and target repo(s) before proposing changes:
 
 1. **Filesystem & CoW support:** Check filesystem type (`df -Th`) and test whether Copy-on-Write reflinks work (`cp --reflink=always` on Linux Btrfs/XFS, `cp -c` on macOS APFS).
-2. **Worktree disk breakdown:** Measure total worktree storage and inspect *what inside* the largest worktrees consumes space (`target/`, `node_modules/`, `.venv/`, `test-output/`, `.next/`, `build/`). Never assume `.git` is the culprit.
+2. **Worktree & Git object disk breakdown:** Measure total worktree storage, inspect *what inside* the largest worktrees consumes space (`target/`, `node_modules/`, `.venv/`, `test-output/`, `.next/`, `build/`), and run `git count-objects -vH` on active repos to catch runaway loose-object/checkpoint bloat inside `.git/objects`.
 3. **RAM & swap attribution:** Inspect `free -h` (or `vm_stat`) and top RSS processes (`ps -eo pid,rss,comm,args --sort=-rss`). Separate agent harnesses from background RAM hogs (headless browser renderers, duplicate LSPs, unthrottled test workers, dev servers).
 4. **Repo & toolchain inventory:** Check manifests (`Cargo.toml`, `package.json`, lockfiles, `pyproject.toml`, `go.mod`), repo source size (excluding build dirs), active CI/deploy CPU architectures, and installed package managers (`pnpm`, `bun`, `uv`, `sccache`, `mold`/`wild`).
 
