@@ -581,8 +581,23 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "init":
+            backup_path = None
+            task_count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            if task_count == 0 and os.path.isfile(board_path):
+                try:
+                    existing_md = open(board_path, "r", encoding="utf-8", errors="replace").read()
+                except OSError:
+                    existing_md = ""
+                if existing_md.strip() and "Auto-rendered from `.t3-project/coord.db`" not in existing_md:
+                    backup_path = os.path.join(os.path.dirname(board_path), "board.legacy.md")
+                    if not os.path.exists(backup_path):
+                        with open(backup_path, "w", encoding="utf-8") as bf:
+                            bf.write(existing_md)
             render_board(conn, board_path)
-            return emit({"ok": True, "root": root, "db": db_path, "board": board_path}, as_json, f"Initialized {db_path} and rendered {board_path}")
+            msg = f"Initialized {db_path} and rendered {board_path}"
+            if backup_path:
+                msg += f" (backed up existing board.md to {backup_path} — import open tasks via `coord.py add`)"
+            return emit({"ok": True, "root": root, "db": db_path, "board": board_path, "legacy_backup": backup_path}, as_json, msg)
 
         if args.cmd == "render":
             render_board(conn, board_path)
