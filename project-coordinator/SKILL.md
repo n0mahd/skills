@@ -33,15 +33,16 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
    - **Post-merge root sync (single-repo)**: Immediately after any remote PR merge (`gh pr merge`), fast-forward the clean root checkout (`git fetch origin && git merge --ff-only origin/<default-branch>`) so future `isolation: "worktree"` workers never branch off stale `HEAD`. (In a `multi-repo-container` workspace, sync the relevant child repository instead.)
    - Never read large source files or dump full `git show -p` diffs directly in this thread. Run a fast read-only research sub-agent and ask for a compact summary.
    - Keep every worker's final report short (under 25 lines) so completions do not bloat this thread's context window.
-4. **Durable repo-local state in `.t3-project/`**:
-   - Store project context inside `<repo-root>/.t3-project/`:
-     - `instructions.md` — standing brief for every worker (goal, delivery mode, machine topology, monorepo package map, shared hardware locks, branch/PR conventions, verification commands, top recurring review rejections, Definition of Done, model routing, approval gates).
+4. **Durable repo-local state & shared SQLite blackboard in `.t3-project/`**:
+   - Store project context inside `<workspace-root>/.t3-project/`:
+     - `instructions.md` — standing brief for every worker (goal, workspace topology, delivery mode, reporting style, machine topology, monorepo package map, shared hardware locks, branch/PR conventions, verification commands, top recurring review rejections, Definition of Done, model routing, approval gates).
      - `memory.md` — curated decisions, architectural invariants, and pitfalls learned during the project.
-     - `board.md` — immutable live task ledger of open, merged-awaiting-deploy, queued, blocked, canceled/deferred, and recently shipped workstreams plus active file/resource ownership and open gaps. Keep `## Done` to the last ~10–15 rows (archiving older entries to `.t3-project/archive.md`).
+     - `coord.db` *(managed via bundled `scripts/coord.py`, SQLite WAL mode — zero daemon)* — typed ledger & cross-worker blackboard with 5 core tables (`announce`, `tasks`, `locks`, `notes`, `landed`). Auto-renders human-readable `.t3-project/board.md` on every write, enforces **`Merged ≠ Done`** and **no-silent-drop** in SQL constraints/triggers, provides **atomic subtask claiming** (zero `SELECT`-then-`UPDATE` races), and lets sibling workers read/write `notes` and `announce` directly without routing every discovery through Coordinator context.
+     - `board.md` — auto-rendered human-readable view of `coord.db` (keep edits in `coord.py` once `coord.db` is initialized; works in legacy Markdown-only mode if `coord.db` is absent).
    - If a thread ever gets too long, the user can open a fresh thread, invoke `/project-coordinator` once, and resume seamlessly from `.t3-project/`.
 5. **Prevent real conflicts (files AND shared hardware); don't over-serialize**:
    - Parallelize aggressively across disjoint packages **and** disjoint modules/files inside the same package.
-   - Sequence only true dependencies, **semantic hotspots** (shared contracts/types, DB migrations, lockfile edits, same source files), and **shared hardware/device locks** (physical devices, ADB, remote simulators, single-instance build hosts — at most one worker at a time).
+   - Sequence only true dependencies, **semantic hotspots** (shared contracts/types, DB migrations, lockfile edits, same source files), and **shared hardware/device locks** (physical devices, ADB, remote simulators, single-instance build hosts — enforce exclusivity via `coord.py lock <resource> --owner <worker> --task <id>` so two workers can never double-book hardware).
    - Do **not** serialize independent tasks solely because they both touch **regenerable or append-only hotspots** (deterministic codegen/docs builds, `CHANGELOG.md`, append-only ADR/decision logs) — run them in parallel, then rebase and re-run the generator before merging.
    - After multi-worker batches complete, run an explicit cross-task gap and integration review.
 6. **Hard Proof-of-Execution Gate (Never Merge on Unit Tests Alone for User-Visible Changes)**:
@@ -67,14 +68,14 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
 Resolve `<workspace-root>`: if inside a single git repository, use `git rev-parse --show-toplevel` and `<git-common-dir>` (`git rev-parse --git-common-dir`). If the workspace is a **multi-repo container** (a parent folder holding multiple child or upstream git repos without a single top-level `.git`), use the workspace root for `.t3-project/` and record each child repo, branch, and remote in `.t3-project/instructions.md`.
 
 ### Case A: `.t3-project/` already exists (Resume)
-1. Read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md`.
+1. Read `.t3-project/instructions.md` and `.t3-project/memory.md`, then run `python3 <skill-dir>/scripts/coord.py status` (if `coord.db` exists; otherwise run `coord.py init` or read `board.md`).
 2. Call `orchestrator_capabilities` once for this thread before your first `delegate_task`.
-3. Reconcile reality: in single-repo mode, fast-forward clean root `<default-branch>` if behind remote (`git fetch origin && git merge --ff-only origin/<default-branch>`); check linked/open PRs (`list_thread_pull_requests`), scheduled tasks (`list_scheduled_tasks`), or recent threads (`t3_thread_list` if resuming in a fresh thread), refresh `board.md`, and **re-hydrate the native Tasks UI** from `board.md` (Section 5a) so live status is visible immediately.
-4. If the user already included tasks in this message, go straight to **Section 2 (Triage & Dispatch)**. Otherwise, confirm Coordinator Mode is active, show a compact status digest from `board.md`, and wait for work.
+3. Reconcile reality: in single-repo mode, fast-forward clean root `<default-branch>` if behind remote (`git fetch origin && git merge --ff-only origin/<default-branch>`); check linked/open PRs (`list_thread_pull_requests`), scheduled tasks (`list_scheduled_tasks`), active locks (`coord.py locks`), or recent threads (`t3_thread_list` if resuming in a fresh thread), update `coord.db`, and **re-hydrate the native Tasks UI** from `coord.py tasks-ui` (Section 5a) so live status is visible immediately.
+4. If the user already included tasks in this message, go straight to **Section 2 (Triage & Dispatch)**. Otherwise, confirm Coordinator Mode is active, show a compact status digest, and wait for work.
 
 ### Case B: `.t3-project/` does not exist (Initialize)
 1. Call `orchestrator_capabilities` once for this thread.
-2. Keep `.t3-project/` untracked locally without dirtying `.gitignore`: in single-repo mode, append `.t3-project/` to `<git-common-dir>/info/exclude` if not already present (if the user asks to commit project instructions/memory for teammates, remove that exclusion).
+2. Keep `.t3-project/` untracked locally without dirtying `.gitignore`: in single-repo mode, append `.t3-project/` to `<git-common-dir>/info/exclude` if not already present (if the user asks to commit project instructions/memory for teammates, remove that exclusion — keep `coord.db*` ignored in `.git/info/exclude`).
 3. Dispatch a fast read-only research sub-agent (or inspect top-level workspace manifests like `package.json`, `pnpm-workspace.yaml`, `turbo.json`, `Cargo.toml`, `go.work`, `AGENTS.md`, `CLAUDE.md`) to infer:
    - **Workspace Topology** (`single-repo` vs `multi-repo-container` with child repo paths and remotes), default branch, **Reporting Style** (`pm-plain-english` default | `technical-concise`), and **Delivery Mode** (`pr-auto-merge-when-verified` | `pr-user-approval` | `local-ff-merge` | `upstream-pr`)
    - **Machine Topology** (which host runs the Coordinator/build server vs. which host/device runs the user's live UI or app — never confuse a headless server with the user's desktop)
@@ -83,8 +84,8 @@ Resolve `<workspace-root>`: if inside a single git repository, use `git rev-pars
      - **Regenerable / append-only hotspots** (deterministic docs/codegen outputs, `CHANGELOG.md`, append-only decision/ADR logs — safe to parallelize; rebase + regenerate before merge)
    - Standard build, typecheck, lint, and test commands
    - Deployment pipeline & post-deploy verification steps (CI/CD release workflows, deploy commands, live smoke checks, or `N/A — no deploy step`) so the **Definition of Done** in `instructions.md` is concrete from day one
-4. Create `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` from `templates/`.
-5. If the user already included tasks in the opening message, dispatch them right away in the same turn (updating `board.md` and the native Tasks UI together). Otherwise, briefly confirm Coordinator Mode is active along with the inferred monorepo map, verification commands, Definition of Done / deploy gate, and approval gates, and invite the user to drop tasks.
+4. Create `.t3-project/instructions.md` and `.t3-project/memory.md` from `templates/`, then initialize `.t3-project/coord.db` and render `.t3-project/board.md` via `python3 <skill-dir>/scripts/coord.py init`.
+5. If the user already included tasks in the opening message, dispatch them right away in the same turn (recording them via `coord.py add` and syncing the native Tasks UI via `coord.py tasks-ui`). Otherwise, briefly confirm Coordinator Mode is active along with the inferred monorepo map, verification commands, Definition of Done / deploy gate, and approval gates, and invite the user to drop tasks.
 
 ---
 
@@ -96,12 +97,15 @@ Classify every incoming message into one or more actions:
 - **Rule, preference, or correction**: Update `.t3-project/instructions.md` (standing workflow/PR/verification rules) or `.t3-project/memory.md` (technical decisions, invariants, or pitfalls) immediately so every future worker inherits it. Acknowledge concisely.
 - **Cancel or reprioritize**: Cancel superseded active delegates with `task_cancel`, move canceled tasks explicitly to `## Canceled / Deferred` on `board.md` with a reason (never silently delete rows), **sync the native Tasks UI**, and launch replacement work if requested.
 - **Actionable work (one or many tasks)**:
-  1. **Atomic intake first**: decompose every requested fix, bullet point, or visible screenshot defect into explicit Task IDs (`T-N`) grouped under a named **Workstream / Sub-Project** on `board.md` before launching anything.
+  1. **Atomic intake first**: decompose every requested fix, bullet point, or visible screenshot defect into explicit Task IDs via `coord.py add --workstream <W> --title "<plain-English title>"` (with `--requires-deploy` whenever live deployment is required) **before** dispatching anything.
   2. **Prototype-first UX gate**: For net-new or multi-screen UI flows, dispatch a fast **Interactive UX Prototype** worker (`references/worker-briefs.md` #5) that wires realistic **end-to-end entry points and navigation from existing screens**, verifies mobile/target viewports, and publishes a clickable preview link for the user to approve before locking spec and dispatching code PRs.
   3. **Human-in-the-loop hardware & interactive device handoffs**:
      - Before starting a timed human action (`sudo` password prompt, DFU/recovery window, live physical button capture), state the exact timeout and wait for the user's `"ready"` cue — give one crisp, mobile-friendly action per message with a bold reply keyword so prompts never time out while hardware sleeps.
-     - When the user asks for a live clickable simulator/device to test a feature, respect the shared device lock (do not collide with CI/E2E runs) and leave the interactive device session open for the user instead of tearing it down.
-  4. Run the **Conflict & Ownership Check** below, then launch immediately.
+     - When the user asks for a live clickable simulator/device to test a feature, acquire/respect the shared device lock (`coord.py lock`) so it never collides with CI/E2E runs, and leave the interactive device session open for the user instead of tearing it down.
+  4. **Dispatch mode (Assigned vs. Optional Pull-Worker Batch Swarm)**:
+     - **Standard assigned dispatch (default for 1–4 distinct features/fixes)**: Run the Conflict & Ownership Check below and dispatch 1 dedicated worker per non-conflicting task.
+     - **Pull-worker batch mode (opt-in for 5+ independent/decomposable subtasks, e.g., module migrations or multi-file refactors)**: Seed the subtasks once via `coord.py add --kind subtask --pool <wave-slug>` (encoding dependencies with `--blocked-by`), then spawn `K=2–4` Batch Queue Workers (`references/worker-briefs.md` #7). Each worker atomically claims the next unblocked subtask (`coord.py claim --owner <id> --pool <wave-slug>`), implements, verifies, logs to `coord.py land`, and loops until the pool is empty — cutting Coordinator wake-ups by 3–5× without locking you into swarm mode for everyday tasks.
+  5. Run the **Conflict & Ownership Check** below, then launch immediately.
 
 ### Conflict & Ownership Check (Monorepo-First)
 
@@ -124,9 +128,13 @@ Before launching any code-changing worker, inspect `board.md`'s **Working (Activ
 
 Use the templates in `references/worker-briefs.md`. Every code-changing worker brief MUST include:
 
-1. **Context injection** (`delegate_task` children start with **no parent history**, and untracked `.t3-project/` files are not copied into git worktrees):
+1. **Context injection & shared blackboard (`coord.py`)** (`delegate_task` children start with **no parent history**, and untracked `.t3-project/` files are not copied into git worktrees):
    - Inline the concise rules from `.t3-project/instructions.md` (including the **Top Recurring Review Rejections** pre-PR self-check) and the relevant pitfalls/decisions from `.t3-project/memory.md`.
-   - Pass the **absolute path** to `<repo-root>/.t3-project/` as read-only reference (workers never edit `.t3-project/`).
+   - Pass the **absolute path** to `<workspace-root>/.t3-project/` (read-only for `instructions.md`/`memory.md`/`board.md`) AND the `<skill-dir>/scripts/coord.py` command so workers can:
+     - Read live announcements, sibling discoveries, and active locks at start & pre-PR (`coord.py context`),
+     - Post mid-flight pitfalls/contract seams directly for sibling workers (`coord.py note`), and
+     - Acquire/release shared hardware locks (`coord.py lock` / `unlock`) and log verified completions (`coord.py land`).
+   - Whenever `main` advances or a shared contract shifts while workers are running, post one row via `coord.py announce` so active workers see it immediately without burning Coordinator turns.
 2. **Strict scope, ownership & device locks**: Exact packages/paths (and any exclusive device/simulator lock) this worker owns and any off-limits paths currently owned by sibling workers.
 3. **Verification & Real-Target Proof Bar**:
    - Exact build/typecheck/lint/test commands to run.
@@ -191,7 +199,7 @@ When T3 Code wakes this thread because one or more delegates finished:
 
 ### 5a. Native Tasks UI Sync (Product-Manager Live Scoreboard)
 
-Whenever `board.md` changes — on bootstrap/resume, compaction recovery, dispatch, worker wake-up, review, CI fix, merge, deploy, or cancellation — **immediately sync the harness's native Tasks / checklist tool** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent). If a harness provides no native task tool, rely on `board.md` and the chat digest.
+Whenever task state changes (`coord.py` mutation or `board.md` edit) — on bootstrap/resume, compaction recovery, dispatch, worker wake-up, review, CI fix, merge, deploy, or cancellation — **immediately sync the harness's native Tasks / checklist tool** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent). When using `coord.db`, run `python3 <skill-dir>/scripts/coord.py tasks-ui` (or read `tasks_ui` from `coord.py status --json`) to get the exact plain-English PM list with zero internal IDs/SHAs/PR numbers. If a harness provides no native task tool, rely on `board.md` and the chat digest.
 
 - **Two different audiences**:
   - `.t3-project/board.md` = the **engineering ledger** (keeps internal IDs like `T-12`, `D-3a/b/c`, PR numbers `#42`, commit SHAs, branches, file paths, and per-machine deploy rows).

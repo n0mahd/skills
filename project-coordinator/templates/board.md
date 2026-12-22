@@ -1,7 +1,7 @@
 # Project Board
 
 > Live coordination board maintained by the Project Coordinator.
-> INVARIANT: Every user ask gets a Task ID and Workstream here before dispatch. Never drop an open Task ID — it may exit only to `## Done` (verified & live-deployed, or `Deploy: N/A`) or `## Canceled / Deferred` (with reason). **Merged ≠ Done**: keep merged changes awaiting deploy in `## Merged (Awaiting Deploy — Not Done Yet)` and `in_progress` in the native Tasks UI. Sync the native Tasks UI after every edit.
+> When `.t3-project/coord.db` is initialized (`scripts/coord.py init`), this file is auto-rendered on every `coord.py` write and SQLite enforces `Merged ≠ Done`, no-silent-drop, atomic subtask claiming, and exclusive hardware/hotspot locks. Sync the native Tasks UI after every state change (`coord.py tasks-ui`).
 
 ## Workstreams (Sub-Projects)
 | Workstream | Outcome / Goal | Progress | Live for User? | Next Milestone |

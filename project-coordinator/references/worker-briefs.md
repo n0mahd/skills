@@ -13,9 +13,14 @@ Copy and adapt the appropriate template when calling `delegate_task`. Replace `<
 ## Standing Project Rules
 <Paste key rules from .t3-project/instructions.md: target branch, PR policy, coding conventions, approval gates.>
 
-## Relevant Project Memory
+## Relevant Project Memory & Shared Blackboard
 <Paste relevant decisions, invariants, and pitfalls from .t3-project/memory.md.>
-- Full project notes (read-only, do not edit): <abs-path-to-repo>/.t3-project/
+- Full project notes (read-only, do not hand-edit): `<abs-workspace-root>/.t3-project/`
+- **Shared SQLite blackboard (`coord.py`)** *(auto-discovers `coord.db` from git worktrees; pass `--root <abs-workspace-root>` in multi-repo containers)*:
+  - At start & before opening PR: `python3 <skill-dir>/scripts/coord.py context` (check Coordinator announcements, sibling notes, and active locks).
+  - Share mid-flight pitfalls/contract seams with siblings: `python3 <skill-dir>/scripts/coord.py note --author <worker-id> --task <task-id> --topic pitfall --message "..."`.
+  - If acquiring a shared hardware/host lock: `python3 <skill-dir>/scripts/coord.py lock <resource> --owner <worker-id> --task <task-id>` (released automatically on `land` or via `unlock`).
+  - On completion, log verified result: `python3 <skill-dir>/scripts/coord.py land <task-id> --author <worker-id> --branch <branch> --pr <url> --sha <sha> --verification "..." --proof "..." --status ready`.
 
 ## Scope & Ownership
 - **Owned paths/packages**: <e.g. packages/api/src/billing/**, apps/web/src/billing/**>
@@ -181,4 +186,31 @@ You are a **read-only root-cause auditor** for `<specific subsystem — e.g. tou
 - **Root cause (verified)** with exact file/line/commit evidence
 - **Minimal clean fix**
 - **Verification check** & **confidence level**
+```
+
+---
+
+## 7. L1 Pull-Worker Batch Swarm Member (`role: "implementation"`, `isolation: "worktree"`, `mode: "async"`)
+
+Opt-in for decomposable high-fanout waves (5+ independent subtasks seeded into `coord.db` with `--kind subtask --pool <wave-slug>`). Spawn `K=2–4` workers in parallel to drain the pool without waking the Coordinator on every subtask.
+
+```markdown
+## Batch Queue Worker Assignment
+You are **Batch Worker `<worker-id>`** draining subtask pool `<wave-slug>` via `<skill-dir>/scripts/coord.py` (workspace root: `<abs-workspace-root>`). Do NOT spawn sub-agents and do NOT hand-edit `.t3-project/board.md`.
+
+## Standing Rules & Verification Bar
+<Paste key rules, verification commands, and Top Recurring Review Rejections from .t3-project/instructions.md.>
+
+## Claim -> Build -> Verify -> Land Loop
+Repeat until `coord.py claim` returns `{"claimed": null}`:
+1. **Check blackboard**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> context --pool <wave-slug>`
+2. **Claim atomically**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> --json claim --owner <worker-id> --pool <wave-slug>` (if `claimed` is `null`, stop and report summary).
+3. **Sync base & branch**: `git fetch origin && git checkout -B <branch-prefix>/<task-id> origin/<default-branch>` (respecting any `announce` base-branch shift).
+4. **Implement & verify**: Stay strictly within the claimed task's `owned_paths`, run all required verification + real-target proof, commit, push, and open a PR (do NOT call `watch_pull_request`).
+5. **Share discoveries**: If you hit a reusable pitfall or contract quirk, post `coord.py note --author <worker-id> --task <task-id> --topic pitfall --message "..."`.
+6. **Land**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> land <task-id> --author <worker-id> --branch <branch> --pr <pr-url> --sha <sha> --verification "<summary>" --proof "<proof>" --status ready`.
+   - If blocked on a product decision or off-limits conflict, run `coord.py update <task-id> --status waiting --stage "needs decision" --details "<why>"`, post a `note`, and move on to the next claimable subtask.
+
+## Required Final Report (under 25 lines)
+List every `<task-id>` landed (branch, PR URL, verification summary), any `<task-id>` moved to `waiting`, and key notes posted to the blackboard.
 ```
