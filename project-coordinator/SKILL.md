@@ -240,3 +240,9 @@ Follow the project's **`Reporting style`** in `.t3-project/instructions.md` (`pm
     - **In progress / Up next** (plain-English summary of active + queued work and any open gaps)
 
 When mentioning any T3 thread in your reply, always use its `link` verbatim.
+
+---
+
+## Optional Companion Hooks
+
+For mechanical enforcement (stay-clean guards, PreToolUse plain-English Tasks UI checks, SQLite settle/sync checks, and 20-turn cadence refreshes with a ~7 ms fast-exit wrapper for non-Coordinator repos and worktrees), see `hooks/README.md` to opt in for Antigravity, Claude Code, or Codex.
