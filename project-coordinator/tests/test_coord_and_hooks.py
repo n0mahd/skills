@@ -346,8 +346,23 @@ class CoordV2TestCase(unittest.TestCase):
 
         st_json = json.loads(self.run_coord("status", "--json").stdout)
         self.assertEqual(st_json["friction_count"], 1)
+        self.assertFalse(st_json["looper_recommended"])
         self.assertEqual(len(st_json["release_trains"]), 1)
         self.assertEqual(st_json["release_trains"][0]["count"], 1)
+        self.assertNotIn("Looper: recommended", self.run_coord("status").stdout)
+
+        # Reaching friction threshold (2) triggers looper_recommended in both JSON and text status
+        self.run_coord("note", "--author", "w2", "--topic", "friction", "--message", "Flaky fixture teardown")
+        st_json_hot = json.loads(self.run_coord("status", "--json").stdout)
+        self.assertEqual(st_json_hot["friction_count"], 2)
+        self.assertTrue(st_json_hot["looper_recommended"])
+        self.assertIn("Looper: recommended", self.run_coord("status").stdout)
+
+        # Cooldown via --mark-looper resets looper_recommended back to False
+        self.run_coord("digest", "--mark-looper", "--json")
+        st_json_cool = json.loads(self.run_coord("status", "--json").stdout)
+        self.assertEqual(st_json_cool["friction_count"], 0)
+        self.assertFalse(st_json_cool["looper_recommended"])
 
 
 HOOKS_DIR = os.path.join(REPO_ROOT, "project-coordinator", "hooks")

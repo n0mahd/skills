@@ -969,6 +969,63 @@ def render_inbox_html(data: dict[str, Any]) -> str:
 """
 
 
+def evaluate_looper(
+    conn: sqlite3.Connection,
+    tasks: list[dict[str, Any]],
+    now_dt: dt.datetime | None = None,
+    looper_threshold: int = 2,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    ref_dt = now_dt or dt.datetime.now(dt.timezone.utc)
+    last_looper_at = get_meta(conn, "last_looper_at")
+    if last_looper_at:
+        friction_notes = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, author, task_id, message, created_at FROM notes WHERE topic = 'friction' AND created_at > ? ORDER BY id DESC",
+                (last_looper_at,),
+            ).fetchall()
+        ]
+    else:
+        friction_notes = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, author, task_id, message, created_at FROM notes WHERE topic = 'friction' ORDER BY id DESC"
+            ).fetchall()
+        ]
+
+    stuck_signals: list[dict[str, Any]] = []
+    total_merged = 0
+    for t in tasks:
+        if t.get("status") == "merged":
+            total_merged += 1
+        elif t.get("status") == "working":
+            upd_dt = parse_utc(t.get("updated_at"))
+            if upd_dt and (ref_dt - upd_dt).total_seconds() > 7200:
+                age_min = int(max(0.0, (ref_dt - upd_dt).total_seconds() // 60))
+                stuck_signals.append({
+                    "kind": "stuck_working",
+                    "task_id": t["id"],
+                    "workstream": t["workstream"],
+                    "message": f"{t['id']} ({t['title']}) stuck in working for {age_min}m",
+                    "age_minutes": age_min,
+                })
+
+    friction_signals: list[dict[str, Any]] = [
+        {
+            "kind": "friction_note",
+            "note_id": n["id"],
+            "author": n["author"],
+            "task_id": n["task_id"],
+            "message": n["message"],
+            "created_at": n["created_at"],
+        }
+        for n in friction_notes
+    ] + stuck_signals
+
+    looper_recommended = bool(len(friction_signals) >= looper_threshold or total_merged >= 6)
+    return friction_signals, len(friction_notes), looper_recommended
+
+
 def build_digest_data(
     conn: sqlite3.Connection,
     meta_hours: float = 2.0,
@@ -978,16 +1035,14 @@ def build_digest_data(
     now_dt = parse_utc(now_str) or dt.datetime.now(dt.timezone.utc)
     last_digest_at = get_meta(conn, "last_digest_at")
     last_meta_at = get_meta(conn, "last_meta_check_at")
-    last_looper_at = get_meta(conn, "last_looper_at")
 
     tasks = [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC, id ASC").fetchall()]
     active_working: list[dict[str, Any]] = []
-    stuck_signals: list[dict[str, Any]] = []
     for t in tasks:
         if t["status"] == "working":
             upd_dt = parse_utc(t["updated_at"])
             age_min = int(max(0.0, (now_dt - upd_dt).total_seconds() // 60)) if upd_dt else 0
-            entry = {
+            active_working.append({
                 "id": t["id"],
                 "workstream": t["workstream"],
                 "title": t["title"],
@@ -995,16 +1050,7 @@ def build_digest_data(
                 "owner": t["owner"],
                 "updated_at": t["updated_at"],
                 "age_minutes": age_min,
-            }
-            active_working.append(entry)
-            if upd_dt and (now_dt - upd_dt).total_seconds() > 7200:
-                stuck_signals.append({
-                    "kind": "stuck_working",
-                    "task_id": t["id"],
-                    "workstream": t["workstream"],
-                    "message": f"{t['id']} ({t['title']}) stuck in working for {age_min}m",
-                    "age_minutes": age_min,
-                })
+            })
 
     if last_digest_at:
         moved_tasks = [t for t in tasks if t["updated_at"] > last_digest_at]
@@ -1060,7 +1106,6 @@ def build_digest_data(
 
     merged_rows = [t for t in tasks if t["status"] == "merged"]
     trains = serialize_trains(group_release_trains(merged_rows))
-    total_merged = sum(tr["count"] for tr in trains)
 
     decision_rows = [t for t in tasks if t["status"] in ("waiting", "ready")]
     needs_tap = {
@@ -1082,35 +1127,12 @@ def build_digest_data(
     meta_elapsed_hours = ((now_dt - last_meta_dt).total_seconds() / 3600.0) if last_meta_dt else None
     meta_check_due = bool(is_active and (last_meta_dt is None or (meta_elapsed_hours is not None and meta_elapsed_hours >= meta_hours)))
 
-    if last_looper_at:
-        friction_notes = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT id, author, task_id, message, created_at FROM notes WHERE topic = 'friction' AND created_at > ? ORDER BY id DESC",
-                (last_looper_at,),
-            ).fetchall()
-        ]
-    else:
-        friction_notes = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT id, author, task_id, message, created_at FROM notes WHERE topic = 'friction' ORDER BY id DESC"
-            ).fetchall()
-        ]
-
-    friction_signals: list[dict[str, Any]] = [
-        {
-            "kind": "friction_note",
-            "note_id": n["id"],
-            "author": n["author"],
-            "task_id": n["task_id"],
-            "message": n["message"],
-            "created_at": n["created_at"],
-        }
-        for n in friction_notes
-    ] + stuck_signals
-
-    looper_recommended = bool(len(friction_signals) >= looper_threshold or total_merged >= 6)
+    friction_signals, _, looper_recommended = evaluate_looper(
+        conn,
+        tasks,
+        now_dt=now_dt,
+        looper_threshold=looper_threshold,
+    )
 
     return {
         "emit": True,
@@ -1664,7 +1686,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             purge_expired_locks(conn)
             counts = {r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()}
-            open_tasks = [dict(r) for r in conn.execute("SELECT id, workstream, title, status, stage, owner, owned_paths, pr_url, blocked_by, release_group, verification FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id").fetchall()]
+            open_tasks = [dict(r) for r in conn.execute("SELECT id, workstream, title, status, stage, owner, owned_paths, pr_url, blocked_by, release_group, verification, updated_at FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id").fetchall()]
             unblocked = find_unblocked_tasks(conn)
             locks = [dict(r) for r in conn.execute("SELECT * FROM locks ORDER BY resource ASC").fetchall()]
             notes = [dict(r) for r in conn.execute("SELECT id, author, task_id, topic, message FROM notes ORDER BY id DESC LIMIT 5").fetchall()]
@@ -1672,16 +1694,7 @@ def main(argv: list[str] | None = None) -> int:
             ui_items = plain_tasks_ui_items(conn)
             merged_rows = [t for t in open_tasks if t["status"] == "merged"]
             release_trains = serialize_trains(group_release_trains(merged_rows))
-            last_looper_at = get_meta(conn, "last_looper_at")
-            if last_looper_at:
-                friction_count = conn.execute(
-                    "SELECT COUNT(*) FROM notes WHERE topic = 'friction' AND created_at > ?",
-                    (last_looper_at,),
-                ).fetchone()[0]
-            else:
-                friction_count = conn.execute(
-                    "SELECT COUNT(*) FROM notes WHERE topic = 'friction'"
-                ).fetchone()[0]
+            _, friction_count, looper_recommended = evaluate_looper(conn, open_tasks)
             payload = {
                 "counts": counts,
                 "open_tasks": open_tasks,
@@ -1689,6 +1702,7 @@ def main(argv: list[str] | None = None) -> int:
                 "locks": locks,
                 "release_trains": release_trains,
                 "friction_count": friction_count,
+                "looper_recommended": looper_recommended,
                 "recent_announce": announces,
                 "recent_notes": notes,
                 "tasks_ui": ui_items,
@@ -1698,6 +1712,7 @@ def main(argv: list[str] | None = None) -> int:
             lines = [
                 f"Counts: {counts} | Unblocked queued: {[u['id'] for u in unblocked]} "
                 f"| Active locks: {[l['resource'] for l in locks]} | Friction signals: {friction_count}"
+                + (" | Looper: recommended" if looper_recommended else "")
             ]
             if release_trains:
                 tr_summary = ", ".join(f"{tr['group']}({tr['count']})" for tr in release_trains)

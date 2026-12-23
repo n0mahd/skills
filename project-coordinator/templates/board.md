@@ -19,7 +19,7 @@ _Nothing currently blocked on user input._ *(When populated, includes `Options:`
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 
 ## Merged (Awaiting Deploy — Not Done Yet)
-_2+ merged items in the same workstream/release group auto-roll up into a single Release-Train row._
+_4+ merged items in the same workstream/release group auto-roll up into a single Release-Train row here (`tasks-ui` rolls up 2+)._
 | ID | Workstream | Task / Release Train | PR / Commit | Verification Proof | Deploy Task / Next Gate |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 
