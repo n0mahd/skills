@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import html
 import json
 import os
 import re
@@ -22,11 +23,42 @@ import sqlite3
 import subprocess
 import sys
 from typing import Any
+from urllib.parse import urlparse
 
 OPEN_STATUSES = ("waiting", "working", "ready", "merged", "queued")
 EXIT_STATUSES = ("done", "canceled")
 VALID_STATUSES = OPEN_STATUSES + EXIT_STATUSES
 VALID_KINDS = ("assigned", "subtask", "gap")
+
+TASK_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("handoff", "TEXT NOT NULL DEFAULT ''"),
+    ("preview_url", "TEXT NOT NULL DEFAULT ''"),
+    ("media_paths", "TEXT NOT NULL DEFAULT ''"),
+    ("choices", "TEXT NOT NULL DEFAULT ''"),
+    ("release_group", "TEXT NOT NULL DEFAULT ''"),
+)
+
+ACK_SPAM = frozenset({
+    "ok",
+    "okay",
+    "k",
+    "got it",
+    "ack",
+    "acknowledged",
+    "on it",
+    "roger",
+    "will do",
+    "thanks",
+    "thank you",
+    "ty",
+    "thx",
+})
+
+META_CHECK_PROMPTS: tuple[str, ...] = (
+    "Are we still doing the right work?",
+    "Should we ship the merged release pile instead of stacking more PRs?",
+    "Should we scale up/down or are we missing anything big?",
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS workstreams (
@@ -56,6 +88,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     verification TEXT NOT NULL DEFAULT '',
     deployed_at TEXT,
     cancel_reason TEXT NOT NULL DEFAULT '',
+    handoff TEXT NOT NULL DEFAULT '',
+    preview_url TEXT NOT NULL DEFAULT '',
+    media_paths TEXT NOT NULL DEFAULT '',
+    choices TEXT NOT NULL DEFAULT '',
+    release_group TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT,
@@ -108,6 +145,12 @@ CREATE TABLE IF NOT EXISTS landed (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status_pool ON tasks(status, pool);
 CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(id DESC);
 CREATE INDEX IF NOT EXISTS idx_announce_created ON announce(id DESC);
@@ -122,6 +165,116 @@ def utc_now() -> str:
 def utc_future(ttl_seconds: int) -> str:
     t = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=max(1, ttl_seconds))
     return t.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_utc(ts: str | None) -> dt.datetime | None:
+    if not ts or not ts.strip():
+        return None
+    raw = ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str, now: str | None = None) -> None:
+    ts = now or utc_now()
+    conn.execute(
+        "INSERT INTO meta(key, value, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        (key, value, ts),
+    )
+
+
+def parse_choices(raw: str) -> list[str]:
+    if not raw:
+        return []
+    return [c.strip() for c in raw.split("|") if c.strip()]
+
+
+def parse_media_paths(raw: str) -> list[str]:
+    if not raw:
+        return []
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def is_safe_http_url(url: str) -> bool:
+    if not url or not url.strip():
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def is_ack_spam(message: str) -> bool:
+    normalized = re.sub(r"[.!?,;:\s]+$", "", (message or "").strip().lower()).strip()
+    return not normalized or normalized in ACK_SPAM
+
+
+def clean_plain_title(raw: str) -> str:
+    cleaned = re.sub(r"\b(?:T|D|R|REV|MV|QA|FIX|UX|LHF|G|V\d+|W|H)[-_]?\d+[a-z0-9-]*\b:?\s*", "", raw or "").strip()
+    cleaned = re.sub(r"\s*\(?#\d+\)?", "", cleaned).strip()
+    cleaned = re.sub(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b", "", cleaned).strip()
+    return re.sub(r"\s{2,}", " ", cleaned).strip() or (raw or "").strip()
+
+
+def truncate_stage(stage: str, max_len: int = 60) -> str:
+    clean = " ".join((stage or "").split())
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[: max_len - 1].rstrip()
+    if " " in cut and len(cut) > max_len // 2:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut + "…"
+
+
+def natural_task_id_key(task_id: str) -> tuple[str, int, str]:
+    m = re.match(r"^([A-Za-z]+)-(\d+)$", task_id.strip())
+    if m:
+        return (m.group(1).upper(), int(m.group(2)), task_id)
+    return ("~", 0, task_id)
+
+
+def group_release_trains(merged_tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for t in merged_tasks:
+        grp = (t.get("release_group") or t.get("workstream") or "default").strip()
+        if grp not in groups:
+            groups[grp] = []
+            order.append(grp)
+        groups[grp].append(t)
+
+    trains: list[dict[str, Any]] = []
+    for grp in order:
+        items = groups[grp]
+        sorted_ids = sorted((t["id"] for t in items), key=natural_task_id_key)
+        latest_ver = next((t["verification"] for t in items if (t.get("verification") or "").strip()), "")
+        next_gate = next((t["stage"] for t in items if (t.get("stage") or "").strip()), "deploy & verify live")
+        trains.append({
+            "group": grp,
+            "workstream": items[0].get("workstream", grp),
+            "release_group": items[0].get("release_group", ""),
+            "count": len(items),
+            "task_ids": sorted_ids,
+            "titles": [t["title"] for t in items],
+            "latest_verification": latest_ver,
+            "next_gate": next_gate,
+            "tasks": items,
+        })
+    return trains
 
 
 def resolve_workspace_root(explicit_root: str | None) -> str:
@@ -190,6 +343,10 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(SCHEMA_SQL)
+    existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info('tasks')").fetchall()}
+    for col_name, col_def in TASK_MIGRATION_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
     return conn
 
 
@@ -263,23 +420,27 @@ def plain_tasks_ui_items(conn: sqlite3.Connection, done_limit: int = 5) -> list[
         "working": ("in_progress", "in progress"),
         "done": ("done", "live"),
     }
-    open_rows = conn.execute(
-        "SELECT workstream, title, status, stage, requires_deploy, deployed_at FROM tasks "
-        "WHERE status IN ('waiting','working','ready','merged','queued') "
-        "ORDER BY CASE status WHEN 'waiting' THEN 1 WHEN 'working' THEN 2 WHEN 'merged' THEN 3 WHEN 'ready' THEN 4 ELSE 5 END, updated_at DESC"
-    ).fetchall()
-    done_rows = conn.execute(
-        "SELECT workstream, title, status, stage, requires_deploy, deployed_at FROM tasks "
-        "WHERE status = 'done' ORDER BY COALESCE(completed_at, updated_at) DESC LIMIT ?",
-        (done_limit,),
-    ).fetchall()
+    open_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, workstream, title, status, stage, requires_deploy, deployed_at, release_group, verification "
+            "FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') "
+            "ORDER BY CASE status WHEN 'waiting' THEN 1 WHEN 'working' THEN 2 WHEN 'ready' THEN 3 WHEN 'merged' THEN 4 ELSE 5 END, updated_at DESC"
+        ).fetchall()
+    ]
+    done_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, workstream, title, status, stage, requires_deploy, deployed_at, release_group, verification "
+            "FROM tasks WHERE status = 'done' ORDER BY COALESCE(completed_at, updated_at) DESC LIMIT ?",
+            (done_limit,),
+        ).fetchall()
+    ]
 
-    all_rows = list(open_rows) + list(done_rows)
     distinct_ws = {r["workstream"] for r in open_rows if r["workstream"]}
     multi_ws = len(distinct_ws) > 1
 
-    items: list[dict[str, str]] = []
-    for r in all_rows[:12]:
+    def format_individual(r: dict[str, Any]) -> dict[str, str]:
         ui_status, default_stage = stage_map[r["status"]]
         stage = (r["stage"] or "").strip()
         if r["status"] == "done":
@@ -288,12 +449,39 @@ def plain_tasks_ui_items(conn: sqlite3.Connection, done_limit: int = 5) -> list[
             stage = stage if stage and "deploy" in stage.lower() else default_stage
         elif not stage or stage.lower() in ("queued", "working", "ready", "waiting"):
             stage = default_stage
+        stage = truncate_stage(stage, 60)
         prefix = f"{r['workstream']}: " if (multi_ws and r["workstream"]) else ""
-        # Strip any accidental internal IDs / PR numbers / SHAs from title
-        clean_title = re.sub(r"\b(?:T|D|R|REV|MV|QA|FIX|UX|LHF|G|V\d+|W|H)[-_]?\d+[a-z0-9-]*\b:?\s*", "", r["title"]).strip()
-        clean_title = re.sub(r"\s*\(?#\d+\)?", "", clean_title).strip()
-        items.append({"title": f"{prefix}{clean_title} — {stage}", "status": ui_status})
-    return items
+        clean_title = clean_plain_title(r["title"])
+        return {"title": f"{prefix}{clean_title} — {stage}", "status": ui_status}
+
+    items: list[dict[str, str]] = []
+    # 1. waiting -> working -> ready as individual rows
+    for st in ("waiting", "working", "ready"):
+        for r in open_rows:
+            if r["status"] == st:
+                items.append(format_individual(r))
+
+    # 2. merged: collapse 2+ items sharing (release_group or workstream) into one release-train row
+    merged_rows = [r for r in open_rows if r["status"] == "merged"]
+    for train in group_release_trains(merged_rows):
+        if train["count"] >= 2:
+            label = train["group"]
+            prefix = f"{label}: " if (multi_ws or train["release_group"]) and label else ""
+            items.append({
+                "title": f"{prefix}{train['count']} merged changes — waiting to deploy",
+                "status": "in_progress",
+            })
+        else:
+            items.append(format_individual(train["tasks"][0]))
+
+    # 3. queued -> done
+    for r in open_rows:
+        if r["status"] == "queued":
+            items.append(format_individual(r))
+    for r in done_rows:
+        items.append(format_individual(r))
+
+    return items[:12]
 
 
 def render_board(conn: sqlite3.Connection, board_path: str) -> None:
@@ -346,7 +534,16 @@ def render_board(conn: sqlite3.Connection, board_path: str) -> None:
     if by_status["waiting"]:
         lines += ["| ID | Workstream | Task | Stage | Notes |", "| :--- | :--- | :--- | :--- | :--- |"]
         for t in by_status["waiting"]:
-            lines.append(f"| {t['id']} | {md_cell(t['workstream'])} | {md_cell(t['title'])} | {md_cell(t['stage'])} | {md_cell(t['details'])} |")
+            note_parts: list[str] = []
+            if (t.get("details") or "").strip():
+                note_parts.append(t["details"].strip())
+            if (t.get("preview_url") or "").strip():
+                note_parts.append(f"Preview: {t['preview_url'].strip()}")
+            choices = parse_choices(t.get("choices", ""))
+            if choices:
+                note_parts.append(f"Options: {' / '.join(choices)}")
+            notes_cell = " · ".join(note_parts)
+            lines.append(f"| {t['id']} | {md_cell(t['workstream'])} | {md_cell(t['title'])} | {md_cell(t['stage'])} | {md_cell(notes_cell)} |")
     else:
         lines.append("_Nothing currently blocked on user input._")
 
@@ -359,9 +556,10 @@ def render_board(conn: sqlite3.Connection, board_path: str) -> None:
     for t in by_status["working"]:
         bp = " / ".join(x for x in (t["branch"], t["pr_url"]) if x)
         own = " / ".join(x for x in (t["owner"], t["thread_ref"]) if x)
+        note_parts = [p for p in ((t.get("details") or "").strip(), f"Handoff: {t['handoff'].strip()}" if (t.get("handoff") or "").strip() else "") if p]
         lines.append(
             f"| {t['id']} | {md_cell(t['workstream'])} | {md_cell(t['title'])} | {md_cell(t['stage'])} "
-            f"| {md_cell(t['owned_paths'])} | {md_cell(bp)} | {md_cell(own)} | {md_cell(t['details'])} |"
+            f"| {md_cell(t['owned_paths'])} | {md_cell(bp)} | {md_cell(own)} | {md_cell(' · '.join(note_parts))} |"
         )
 
     lines += [
@@ -371,9 +569,10 @@ def render_board(conn: sqlite3.Connection, board_path: str) -> None:
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for t in by_status["ready"]:
+        proof_parts = [p for p in ((t.get("verification") or "").strip(), f"Handoff: {t['handoff'].strip()}" if (t.get("handoff") or "").strip() else "") if p]
         lines.append(
             f"| {t['id']} | {md_cell(t['workstream'])} | {md_cell(t['title'])} | {md_cell(t['pr_url'] or t['branch'])} "
-            f"| {md_cell(t['verification'])} | {md_cell(t['stage'])} |"
+            f"| {md_cell(' · '.join(proof_parts))} | {md_cell(t['stage'])} |"
         )
 
     lines += [
@@ -382,11 +581,24 @@ def render_board(conn: sqlite3.Connection, board_path: str) -> None:
         "| ID | Workstream | Task | PR / Branch | Verification Proof | Next Gate |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
-    for t in by_status["merged"]:
-        lines.append(
-            f"| {t['id']} | {md_cell(t['workstream'])} | {md_cell(t['title'])} | {md_cell(t['pr_url'] or t['branch'])} "
-            f"| {md_cell(t['verification'])} | {md_cell(t['stage'] or 'deploy & verify live')} |"
-        )
+    for train in group_release_trains(by_status["merged"]):
+        if train["count"] >= 4:
+            id_range = f"{train['task_ids'][0]}..{train['task_ids'][-1]} ({train['count']} items)"
+            train_title = f"Release train: {train['group']} ({train['count']} merged items)"
+            train_ref = f"{train['count']} items in coord.db"
+            lines.append(
+                f"| {md_cell(id_range)} | {md_cell(train['workstream'])} "
+                f"| {md_cell(train_title)} "
+                f"| {md_cell(train_ref)} "
+                f"| {md_cell(train['latest_verification'])} "
+                f"| {md_cell(train['next_gate'])} |"
+            )
+        else:
+            for t in train["tasks"]:
+                lines.append(
+                    f"| {t['id']} | {md_cell(t['workstream'])} | {md_cell(t['title'])} | {md_cell(t['pr_url'] or t['branch'])} "
+                    f"| {md_cell(t['verification'])} | {md_cell(t['stage'] or 'deploy & verify live')} |"
+                )
 
     lines += [
         "",
@@ -457,6 +669,498 @@ def render_board(conn: sqlite3.Connection, board_path: str) -> None:
     os.replace(tmp_path, board_path)
 
 
+def serialize_trains(trains: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "group": tr["group"],
+            "workstream": tr["workstream"],
+            "count": tr["count"],
+            "task_ids": tr["task_ids"],
+            "titles": tr["titles"],
+            "latest_verification": tr["latest_verification"],
+            "next_gate": tr["next_gate"],
+        }
+        for tr in trains
+    ]
+
+
+def build_inbox_data(conn: sqlite3.Connection, title: str = "") -> dict[str, Any]:
+    tasks = [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC, id ASC").fetchall()]
+    ws_rows = [dict(r) for r in conn.execute("SELECT * FROM workstreams ORDER BY updated_at DESC").fetchall()]
+
+    # Keep waiting before ready, newest updated_at first within each group (tasks already ordered updated_at DESC)
+    waiting_rows = [t for t in tasks if t["status"] == "waiting"]
+    ready_rows = [t for t in tasks if t["status"] == "ready"]
+    decisions: list[dict[str, Any]] = []
+    for t in waiting_rows + ready_rows:
+        choices = parse_choices(t.get("choices", ""))
+        if not choices and t["status"] == "ready":
+            choices = ["Approve", "Revise", "Park"]
+        decisions.append({
+            "id": t["id"],
+            "workstream": t["workstream"],
+            "title": t["title"],
+            "status": t["status"],
+            "stage": t["stage"],
+            "details": t["details"],
+            "handoff": t.get("handoff", ""),
+            "preview_url": t.get("preview_url", ""),
+            "media_paths": parse_media_paths(t.get("media_paths", "")),
+            "choices": choices,
+            "pr_url": t.get("pr_url", ""),
+        })
+
+    merged_rows = [t for t in tasks if t["status"] == "merged"]
+    trains = serialize_trains(group_release_trains(merged_rows))
+
+    ws_names = [w["name"] for w in ws_rows]
+    for t in tasks:
+        if t["workstream"] not in ws_names:
+            ws_names.append(t["workstream"])
+    ws_meta = {w["name"]: w for w in ws_rows}
+
+    active_workstreams: list[dict[str, Any]] = []
+    for ws in ws_names:
+        wt = [t for t in tasks if t["workstream"] == ws and t["status"] != "canceled"]
+        if not wt:
+            continue
+        done_n = sum(1 for t in wt if t["status"] == "done")
+        working_n = sum(1 for t in wt if t["status"] == "working")
+        merged_n = sum(1 for t in wt if t["status"] == "merged")
+        waiting_n = sum(1 for t in wt if t["status"] == "waiting")
+        ready_n = sum(1 for t in wt if t["status"] == "ready")
+        total_n = len(wt)
+        meta = ws_meta.get(ws, {})
+        active_workstreams.append({
+            "name": ws,
+            "goal": meta.get("goal", ""),
+            "done": done_n,
+            "total": total_n,
+            "working": working_n,
+            "merged": merged_n,
+            "waiting": waiting_n,
+            "ready": ready_n,
+            "next_milestone": meta.get("next_milestone", ""),
+            "percent": int(round((done_n / total_n) * 100)) if total_n else 0,
+        })
+
+    return {
+        "title": title or "Project Decision & Progress Inbox",
+        "generated_at": utc_now(),
+        "decisions": decisions,
+        "release_trains": trains,
+        "active_workstreams": active_workstreams,
+    }
+
+
+def render_inbox_text(data: dict[str, Any]) -> str:
+    lines: list[str] = [f"# {data['title']}", ""]
+    decisions = data["decisions"]
+    lines.append(f"## Needs Your Tap ({len(decisions)})")
+    if not decisions:
+        lines.append("Nothing waiting on you right now.")
+    else:
+        for d in decisions:
+            headline = clean_plain_title(d["title"])
+            ws_prefix = f"[{d['workstream']}] " if d["workstream"] else ""
+            lines.append(f"- **{ws_prefix}{headline}** ({d['stage'] or d['status']})")
+            if d["details"]:
+                lines.append(f"  {d['details']}")
+            if d["handoff"]:
+                lines.append(f"  Handoff: {d['handoff']}")
+            if is_safe_http_url(d["preview_url"]):
+                lines.append(f"  Preview: {d['preview_url']}")
+            if d["media_paths"]:
+                lines.append(f"  Media: {', '.join(d['media_paths'])}")
+            if d["choices"]:
+                lines.append(f"  **Options:** {' / '.join(d['choices'])}")
+
+    trains = data["release_trains"]
+    if trains:
+        lines += ["", f"## Release Trains Awaiting Deploy ({sum(t['count'] for t in trains)} merged)"]
+        for tr in trains:
+            lines.append(f"- **{tr['group']}**: {tr['count']} merged — {tr['next_gate']}")
+
+    workstreams = data["active_workstreams"]
+    if workstreams:
+        lines += ["", "## Workstream Progress"]
+        for ws in workstreams:
+            extra = []
+            if ws["working"]:
+                extra.append(f"{ws['working']} active")
+            if ws["merged"]:
+                extra.append(f"{ws['merged']} awaiting deploy")
+            if ws["waiting"] + ws["ready"]:
+                extra.append(f"{ws['waiting'] + ws['ready']} waiting on you")
+            tail = f" ({', '.join(extra)})" if extra else ""
+            lines.append(f"- **{ws['name']}**: {ws['done']}/{ws['total']} done ({ws['percent']}%){tail}")
+    return "\n".join(lines)
+
+
+def render_inbox_html(data: dict[str, Any]) -> str:
+    e = lambda v: html.escape(str(v or ""), quote=True)
+    title_html = e(data["title"])
+    gen_html = e(data["generated_at"])
+
+    decision_cards: list[str] = []
+    for d in data["decisions"]:
+        headline = e(clean_plain_title(d["title"]))
+        ws = e(d["workstream"])
+        badge_cls = "badge-wait" if d["status"] == "waiting" else "badge-ready"
+        badge_txt = "Waiting on You" if d["status"] == "waiting" else "Ready for Review"
+        stage_html = f'<span class="stage">{e(d["stage"])}</span>' if d["stage"] else ""
+        details_html = f'<p class="detail">{e(d["details"])}</p>' if d["details"] else ""
+        handoff_html = f'<p class="handoff"><strong>Handoff:</strong> {e(d["handoff"])}</p>' if d["handoff"] else ""
+
+        preview_html = ""
+        if is_safe_http_url(d["preview_url"]):
+            safe_url = e(d["preview_url"].strip())
+            preview_html = f'<a class="preview-btn" href="{safe_url}" target="_blank" rel="noopener noreferrer">Open Preview ↗</a>'
+
+        media_tags: list[str] = []
+        for mp in d["media_paths"]:
+            if not mp or "://" in mp:
+                continue
+            if os.path.isfile(mp):
+                abs_mp = os.path.abspath(mp)
+                media_tags.append(f'<img class="media-img" src="{e(abs_mp)}" alt="{headline}" loading="lazy">')
+        media_html = f'<div class="media-grid">{"".join(media_tags)}</div>' if media_tags else ""
+
+        chips_html = ""
+        if d["choices"]:
+            chips = "".join(f'<span class="chip">{e(c)}</span>' for c in d["choices"])
+            chips_html = f'<div class="chips"><span class="chips-label">Reply:</span>{chips}</div>'
+
+        decision_cards.append(
+            f'<article class="card decision-card">'
+            f'<div class="card-top"><span class="ws-tag">{ws}</span><span class="badge {badge_cls}">{badge_txt}</span>{stage_html}</div>'
+            f'<h3>{headline}</h3>'
+            f'{details_html}{handoff_html}{media_html}'
+            f'<div class="card-actions">{preview_html}{chips_html}</div>'
+            f'</article>'
+        )
+
+    decisions_section = (
+        "".join(decision_cards)
+        if decision_cards
+        else '<div class="empty">Nothing waiting on your decision right now.</div>'
+    )
+
+    train_cards: list[str] = []
+    for tr in data["release_trains"]:
+        sample_titles = [clean_plain_title(t) for t in tr["titles"][:4]]
+        more = tr["count"] - len(sample_titles)
+        bullets = "".join(f"<li>{e(st)}</li>" for st in sample_titles)
+        if more > 0:
+            bullets += f'<li class="muted">+ {more} more merged items</li>'
+        ver_html = f'<p class="meta-line"><strong>Latest verification:</strong> {e(tr["latest_verification"])}</p>' if tr["latest_verification"] else ""
+        train_cards.append(
+            f'<article class="card train-card">'
+            f'<div class="card-top"><span class="ws-tag">{e(tr["group"])}</span><span class="badge badge-train">{tr["count"]} merged</span></div>'
+            f'<p class="meta-line"><strong>Next gate:</strong> {e(tr["next_gate"])}</p>'
+            f'{ver_html}'
+            f'<ul class="train-list">{bullets}</ul>'
+            f'</article>'
+        )
+    trains_section = (
+        "".join(train_cards)
+        if train_cards
+        else '<div class="empty">No merged release trains awaiting deploy.</div>'
+    )
+
+    ws_cards: list[str] = []
+    for ws in data["active_workstreams"]:
+        pct = max(0, min(100, int(ws["percent"])))
+        goal_html = f'<p class="detail">{e(ws["goal"])}</p>' if ws["goal"] else ""
+        next_html = f'<p class="meta-line"><strong>Next milestone:</strong> {e(ws["next_milestone"])}</p>' if ws["next_milestone"] else ""
+        ws_cards.append(
+            f'<article class="card ws-card">'
+            f'<div class="card-top"><span class="ws-name">{e(ws["name"])}</span><span class="ws-stat">{ws["done"]}/{ws["total"]} done ({pct}%)</span></div>'
+            f'<div class="progress-bar"><div class="progress-fill" style="width:{pct}%"></div></div>'
+            f'<div class="ws-pills">'
+            f'<span class="pill">Active: {ws["working"]}</span>'
+            f'<span class="pill">Awaiting deploy: {ws["merged"]}</span>'
+            f'<span class="pill">Needs tap: {ws["waiting"] + ws["ready"]}</span>'
+            f'</div>'
+            f'{goal_html}{next_html}'
+            f'</article>'
+        )
+    ws_section = "".join(ws_cards) if ws_cards else '<div class="empty">No workstreams recorded yet.</div>'
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title_html}</title>
+<style>
+  :root {{
+    --bg: #0f1115; --surface: #171a21; --border: #262b36;
+    --text: #eef1f6; --muted: #98a2b3; --accent: #5b8cff;
+    --warn: #f59e0b; --ok: #22c55e; --train: #a855f7;
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root {{
+      --bg: #f6f7fb; --surface: #ffffff; --border: #e2e6ef;
+      --text: #111827; --muted: #667085; --accent: #2563eb;
+      --warn: #d97706; --ok: #16a34a; --train: #7c3aed;
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; }}
+  .wrap {{ max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }}
+  header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 24px; }}
+  h1 {{ margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }}
+  .ts {{ color: var(--muted); font-size: 0.85rem; }}
+  h2 {{ font-size: 1.05rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 28px 0 12px; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }}
+  .stack {{ display: flex; flex-direction: column; gap: 14px; }}
+  .card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }}
+  .card-top {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }}
+  .ws-tag {{ font-size: 0.78rem; font-weight: 600; color: var(--accent); background: rgba(91,140,255,0.12); padding: 2px 8px; border-radius: 999px; }}
+  .badge {{ font-size: 0.75rem; font-weight: 600; padding: 2px 8px; border-radius: 999px; }}
+  .badge-wait {{ background: rgba(245,158,11,0.16); color: var(--warn); }}
+  .badge-ready {{ background: rgba(34,197,94,0.16); color: var(--ok); }}
+  .badge-train {{ background: rgba(168,85,247,0.16); color: var(--train); }}
+  .stage {{ font-size: 0.8rem; color: var(--muted); }}
+  h3 {{ margin: 0 0 6px; font-size: 1.05rem; }}
+  .detail, .handoff, .meta-line {{ margin: 6px 0; font-size: 0.92rem; color: var(--text); }}
+  .handoff {{ color: var(--muted); }}
+  .media-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 10px 0; }}
+  .media-img {{ width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--border); display: block; }}
+  .card-actions {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }}
+  .preview-btn {{ display: inline-block; background: var(--accent); color: #fff; text-decoration: none; font-size: 0.85rem; font-weight: 600; padding: 6px 12px; border-radius: 8px; }}
+  .chips {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
+  .chips-label {{ font-size: 0.8rem; color: var(--muted); margin-right: 2px; }}
+  .chip {{ font-size: 0.82rem; font-weight: 600; border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; background: var(--bg); }}
+  .train-list {{ margin: 8px 0 0 18px; padding: 0; font-size: 0.9rem; }}
+  .train-list li {{ margin: 3px 0; }}
+  .muted {{ color: var(--muted); }}
+  .ws-name {{ font-weight: 700; font-size: 1rem; }}
+  .ws-stat {{ margin-left: auto; font-size: 0.85rem; color: var(--muted); }}
+  .progress-bar {{ height: 8px; background: var(--border); border-radius: 999px; overflow: hidden; margin: 8px 0 10px; }}
+  .progress-fill {{ height: 100%; background: var(--ok); border-radius: 999px; }}
+  .ws-pills {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }}
+  .pill {{ font-size: 0.78rem; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 2px 7px; }}
+  .empty {{ padding: 14px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); font-size: 0.9rem; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{title_html}</h1>
+    <span class="ts">Updated {gen_html}</span>
+  </header>
+  <section>
+    <h2>Decision Inbox ({len(data["decisions"])})</h2>
+    <div class="stack">{decisions_section}</div>
+  </section>
+  <section>
+    <h2>Release Trains Awaiting Deploy ({sum(t["count"] for t in data["release_trains"])})</h2>
+    <div class="grid">{trains_section}</div>
+  </section>
+  <section>
+    <h2>Active Workstreams ({len(data["active_workstreams"])})</h2>
+    <div class="grid">{ws_section}</div>
+  </section>
+</div>
+</body>
+</html>
+"""
+
+
+def build_digest_data(
+    conn: sqlite3.Connection,
+    meta_hours: float = 2.0,
+    looper_threshold: int = 2,
+) -> dict[str, Any]:
+    now_str = utc_now()
+    now_dt = parse_utc(now_str) or dt.datetime.now(dt.timezone.utc)
+    last_digest_at = get_meta(conn, "last_digest_at")
+    last_meta_at = get_meta(conn, "last_meta_check_at")
+    last_looper_at = get_meta(conn, "last_looper_at")
+
+    tasks = [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC, id ASC").fetchall()]
+    active_working: list[dict[str, Any]] = []
+    stuck_signals: list[dict[str, Any]] = []
+    for t in tasks:
+        if t["status"] == "working":
+            upd_dt = parse_utc(t["updated_at"])
+            age_min = int(max(0.0, (now_dt - upd_dt).total_seconds() // 60)) if upd_dt else 0
+            entry = {
+                "id": t["id"],
+                "workstream": t["workstream"],
+                "title": t["title"],
+                "stage": t["stage"],
+                "owner": t["owner"],
+                "updated_at": t["updated_at"],
+                "age_minutes": age_min,
+            }
+            active_working.append(entry)
+            if upd_dt and (now_dt - upd_dt).total_seconds() > 7200:
+                stuck_signals.append({
+                    "kind": "stuck_working",
+                    "task_id": t["id"],
+                    "workstream": t["workstream"],
+                    "message": f"{t['id']} ({t['title']}) stuck in working for {age_min}m",
+                    "age_minutes": age_min,
+                })
+
+    if last_digest_at:
+        moved_tasks = [t for t in tasks if t["updated_at"] > last_digest_at]
+        landed_since = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT task_id, author, verification, created_at FROM landed WHERE created_at > ? ORDER BY id DESC",
+                (last_digest_at,),
+            ).fetchall()
+        ]
+        notes_since_count = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE created_at > ?",
+            (last_digest_at,),
+        ).fetchone()[0]
+        has_changes = bool(moved_tasks or landed_since or notes_since_count > 0)
+    else:
+        moved_tasks = [t for t in tasks if t["status"] != "queued"]
+        landed_since = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT task_id, author, verification, created_at FROM landed ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+        ]
+        has_changes = any(t["status"] in OPEN_STATUSES for t in tasks)
+
+    is_active = bool(active_working or has_changes)
+
+    moved_by_ws: dict[str, list[dict[str, Any]]] = {}
+    seen_ids: set[str] = set()
+    for t in moved_tasks:
+        seen_ids.add(t["id"])
+        moved_by_ws.setdefault(t["workstream"], []).append({
+            "id": t["id"],
+            "title": t["title"],
+            "status": t["status"],
+            "stage": t["stage"],
+            "updated_at": t["updated_at"],
+        })
+    task_map = {t["id"]: t for t in tasks}
+    for ln in landed_since:
+        tid = ln["task_id"]
+        if tid in seen_ids:
+            continue
+        t = task_map.get(tid)
+        ws = t["workstream"] if t else "general"
+        moved_by_ws.setdefault(ws, []).append({
+            "id": tid,
+            "title": t["title"] if t else tid,
+            "status": t["status"] if t else "landed",
+            "stage": t["stage"] if t else "landed",
+            "updated_at": ln["created_at"],
+        })
+
+    merged_rows = [t for t in tasks if t["status"] == "merged"]
+    trains = serialize_trains(group_release_trains(merged_rows))
+    total_merged = sum(tr["count"] for tr in trains)
+
+    decision_rows = [t for t in tasks if t["status"] in ("waiting", "ready")]
+    needs_tap = {
+        "count": len(decision_rows),
+        "items": [
+            {
+                "id": t["id"],
+                "workstream": t["workstream"],
+                "title": clean_plain_title(t["title"]),
+                "status": t["status"],
+                "choices": parse_choices(t.get("choices", "")) or (["Approve", "Revise", "Park"] if t["status"] == "ready" else []),
+                "preview_url": t.get("preview_url", ""),
+            }
+            for t in decision_rows
+        ],
+    }
+
+    last_meta_dt = parse_utc(last_meta_at)
+    meta_elapsed_hours = ((now_dt - last_meta_dt).total_seconds() / 3600.0) if last_meta_dt else None
+    meta_check_due = bool(is_active and (last_meta_dt is None or (meta_elapsed_hours is not None and meta_elapsed_hours >= meta_hours)))
+
+    if last_looper_at:
+        friction_notes = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, author, task_id, message, created_at FROM notes WHERE topic = 'friction' AND created_at > ? ORDER BY id DESC",
+                (last_looper_at,),
+            ).fetchall()
+        ]
+    else:
+        friction_notes = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, author, task_id, message, created_at FROM notes WHERE topic = 'friction' ORDER BY id DESC"
+            ).fetchall()
+        ]
+
+    friction_signals: list[dict[str, Any]] = [
+        {
+            "kind": "friction_note",
+            "note_id": n["id"],
+            "author": n["author"],
+            "task_id": n["task_id"],
+            "message": n["message"],
+            "created_at": n["created_at"],
+        }
+        for n in friction_notes
+    ] + stuck_signals
+
+    looper_recommended = bool(len(friction_signals) >= looper_threshold or total_merged >= 6)
+
+    return {
+        "emit": True,
+        "is_active": is_active,
+        "generated_at": now_str,
+        "last_digest_at": last_digest_at,
+        "moved": moved_by_ws,
+        "active_working": active_working,
+        "release_trains": trains,
+        "needs_tap": needs_tap,
+        "meta_check_due": meta_check_due,
+        "meta_prompts": list(META_CHECK_PROMPTS) if meta_check_due else [],
+        "friction_signals": friction_signals,
+        "looper_recommended": looper_recommended,
+    }
+
+
+def render_digest_text(data: dict[str, Any]) -> str:
+    lines: list[str] = ["=== Activity Digest ==="]
+    if data["moved"]:
+        lines.append("Moved since last update:")
+        for ws, items in data["moved"].items():
+            lines.append(f"  [{ws}]")
+            for it in items:
+                lines.append(f"    - {clean_plain_title(it['title'])} -> {it['status']} ({it['stage']})")
+    if data["active_working"]:
+        lines.append("Currently active:")
+        for w in data["active_working"]:
+            lines.append(f"  - [{w['workstream']}] {clean_plain_title(w['title'])} — {w['stage']} ({w['age_minutes']}m)")
+    if data["release_trains"]:
+        lines.append("Release trains awaiting deploy:")
+        for tr in data["release_trains"]:
+            lines.append(f"  - {tr['group']}: {tr['count']} merged ({tr['next_gate']})")
+    nt = data["needs_tap"]
+    if nt["count"]:
+        lines.append(f"Needs your tap ({nt['count']}):")
+        for it in nt["items"]:
+            opts = f" [Options: {' / '.join(it['choices'])}]" if it["choices"] else ""
+            lines.append(f"  - [{it['workstream']}] {it['title']}{opts}")
+    if data["meta_check_due"]:
+        lines.append("2h Meta Check:")
+        for pr in data["meta_prompts"]:
+            lines.append(f"  - {pr}")
+    if data["looper_recommended"]:
+        lines.append(f"Looper recommended ({len(data['friction_signals'])} friction signals, {sum(tr['count'] for tr in data['release_trains'])} merged awaiting deploy):")
+        for sig in data["friction_signals"][:5]:
+            lines.append(f"  - {sig['message']}")
+    return "\n".join(lines)
+
+
 def emit(data: Any, as_json: bool, text_fallback: str = "") -> int:
     if as_json or not text_fallback:
         print(json.dumps(data, indent=2))
@@ -501,6 +1205,11 @@ def main(argv: list[str] | None = None) -> int:
     add_p.add_argument("--verification", default="")
     add_p.add_argument("--deployed", action="store_true")
     add_p.add_argument("--cancel-reason", default="")
+    add_p.add_argument("--handoff", default="", help="Concise quiet-work handoff for next agent/reviewer/human")
+    add_p.add_argument("--preview-url", default="", help="Shareable visual preview / prototype / artifact URL")
+    add_p.add_argument("--media", default="", help="Comma-separated local image/screenshot file paths")
+    add_p.add_argument("--choices", default="", help="Pipe-separated quick-reply choices (e.g. Approve|Revise|Park)")
+    add_p.add_argument("--release-group", default="", help="Optional release-train group label (defaults to workstream)")
 
     up_p = sub.add_parser("update", help="Update an existing task")
     up_p.add_argument("id")
@@ -518,6 +1227,11 @@ def main(argv: list[str] | None = None) -> int:
     up_p.add_argument("--verification")
     up_p.add_argument("--deployed", action="store_true")
     up_p.add_argument("--cancel-reason")
+    up_p.add_argument("--handoff")
+    up_p.add_argument("--preview-url")
+    up_p.add_argument("--media")
+    up_p.add_argument("--choices")
+    up_p.add_argument("--release-group")
 
     cl_p = sub.add_parser("claim", help="Atomically claim the next unblocked queued task/subtask")
     cl_p.add_argument("--owner", required=True)
@@ -538,6 +1252,10 @@ def main(argv: list[str] | None = None) -> int:
     la_p.add_argument("--status", choices=("ready", "merged", "done"), default="")
     la_p.add_argument("--stage", default="")
     la_p.add_argument("--deployed", action="store_true")
+    la_p.add_argument("--handoff", default="")
+    la_p.add_argument("--preview-url", default="")
+    la_p.add_argument("--media", default="")
+    la_p.add_argument("--choices", default="")
 
     sub.add_parser("unblocked", help="List queued tasks whose dependencies are all finished")
 
@@ -546,16 +1264,31 @@ def main(argv: list[str] | None = None) -> int:
     an_p.add_argument("--scope", default="all")
     an_p.add_argument("--author", default="coordinator")
 
-    no_p = sub.add_parser("note", help="Append a discovery/pitfall/seam note to the shared blackboard")
+    no_p = sub.add_parser("note", help="Append a discovery/pitfall/seam/friction note to the shared blackboard")
     no_p.add_argument("--author", required=True)
     no_p.add_argument("--message", required=True)
     no_p.add_argument("--task", default="")
-    no_p.add_argument("--topic", default="general")
+    no_p.add_argument("--topic", default="general", help="Topic tag (pitfall, contract, reuse, friction, general)")
 
-    cx_p = sub.add_parser("context", help="Worker read: recent announcements, sibling notes, locks, and landed work")
+    cx_p = sub.add_parser("context", help="Worker read: recent announcements, sibling notes, locks, handoffs, and landed work")
     cx_p.add_argument("--since-id", type=int, default=0)
     cx_p.add_argument("--limit", type=int, default=15)
     cx_p.add_argument("--pool", default="")
+    cx_p.add_argument("--json", dest="cmd_json", action="store_true")
+
+    in_p = sub.add_parser("inbox", help="Decision & Progress Inbox (plain text, JSON, or self-contained visual HTML)")
+    in_p.add_argument("--html", dest="html_path", default="", help="Write responsive self-contained HTML inbox to path")
+    in_p.add_argument("--title", default="", help="Optional project title for the inbox")
+    in_p.add_argument("--json", dest="cmd_json", action="store_true")
+
+    dg_p = sub.add_parser("digest", help="Activity-gated periodic digest with 2h meta check and Looper bottleneck signals")
+    dg_p.add_argument("--only-if-active", action="store_true", help="Exit quietly without spam when idle")
+    dg_p.add_argument("--meta-hours", type=float, default=2.0, help="Hours between 2h meta checks (default: 2.0)")
+    dg_p.add_argument("--looper-threshold", type=int, default=2, help="Friction signal count triggering Looper (default: 2)")
+    dg_p.add_argument("--mark-sent", action="store_true", help="Record last_digest_at in meta")
+    dg_p.add_argument("--mark-meta", action="store_true", help="Record last_meta_check_at in meta")
+    dg_p.add_argument("--mark-looper", action="store_true", help="Record last_looper_at in meta")
+    dg_p.add_argument("--json", dest="cmd_json", action="store_true")
 
     lk_p = sub.add_parser("lock", help="Acquire or renew an exclusive resource/hardware lock")
     lk_p.add_argument("resource")
@@ -623,13 +1356,15 @@ def main(argv: list[str] | None = None) -> int:
                     """INSERT INTO tasks(
                         id, workstream, title, details, status, stage, kind, pool, owner,
                         owned_paths, branch, pr_url, thread_ref, blocked_by, requires_deploy,
-                        verification, deployed_at, cancel_reason, created_at, updated_at, completed_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        verification, deployed_at, cancel_reason, handoff, preview_url,
+                        media_paths, choices, release_group, created_at, updated_at, completed_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         tid, args.workstream, args.title, args.details, args.status, stage, args.kind,
                         args.pool, args.owner, args.paths, args.branch, args.pr, args.thread,
                         args.blocked_by, 1 if args.requires_deploy else 0, args.verification,
-                        deployed_at, args.cancel_reason, now, now, completed_at,
+                        deployed_at, args.cancel_reason, args.handoff, args.preview_url,
+                        args.media, args.choices, args.release_group, now, now, completed_at,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -654,7 +1389,8 @@ def main(argv: list[str] | None = None) -> int:
                 ("status", "status"), ("stage", "stage"), ("title", "title"), ("details", "details"),
                 ("owner", "owner"), ("paths", "owned_paths"), ("branch", "branch"), ("pr", "pr_url"),
                 ("thread", "thread_ref"), ("blocked_by", "blocked_by"), ("verification", "verification"),
-                ("cancel_reason", "cancel_reason"),
+                ("cancel_reason", "cancel_reason"), ("handoff", "handoff"), ("preview_url", "preview_url"),
+                ("media", "media_paths"), ("choices", "choices"), ("release_group", "release_group"),
             ):
                 val = getattr(args, flag)
                 if val is not None:
@@ -738,8 +1474,14 @@ def main(argv: list[str] | None = None) -> int:
                 conn.execute(
                     """UPDATE tasks SET status=?, stage=?, branch=COALESCE(NULLIF(?,''), branch),
                        pr_url=COALESCE(NULLIF(?,''), pr_url), verification=COALESCE(NULLIF(?,''), verification),
+                       handoff=COALESCE(NULLIF(?,''), handoff), preview_url=COALESCE(NULLIF(?,''), preview_url),
+                       media_paths=COALESCE(NULLIF(?,''), media_paths), choices=COALESCE(NULLIF(?,''), choices),
                        deployed_at=?, completed_at=?, updated_at=? WHERE id=?""",
-                    (new_status, new_stage, args.branch, args.pr, args.verification, deployed_at, completed_at, now, args.id),
+                    (
+                        new_status, new_stage, args.branch, args.pr, args.verification,
+                        args.handoff, args.preview_url, args.media, args.choices,
+                        deployed_at, completed_at, now, args.id,
+                    ),
                 )
                 conn.execute("DELETE FROM locks WHERE task_id = ?", (args.id,))
                 conn.execute("COMMIT")
@@ -774,6 +1516,13 @@ def main(argv: list[str] | None = None) -> int:
             return emit(row, as_json, f"Announced #{row['id']} [{row['scope']}]: {row['message']}")
 
         if args.cmd == "note":
+            if is_ack_spam(args.message):
+                sys.stderr.write(
+                    "ERROR: Quiet-work discipline rejects empty or pure-ACK notes "
+                    "('ok', 'got it', 'ack', 'on it', 'thanks', etc.). "
+                    "Log only concrete pitfalls, contracts, reuse pointers, or friction.\n"
+                )
+                return 2
             now = utc_now()
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
@@ -798,7 +1547,20 @@ def main(argv: list[str] | None = None) -> int:
             notes = [dict(r) for r in conn.execute("SELECT * FROM notes WHERE id > ? ORDER BY id DESC LIMIT ?", (args.since_id, args.limit)).fetchall()]
             locks = [dict(r) for r in conn.execute("SELECT * FROM locks ORDER BY resource ASC").fetchall()]
             landed = [dict(r) for r in conn.execute("SELECT task_id, author, pr_url, commit_sha, verification, created_at FROM landed ORDER BY id DESC LIMIT 10").fetchall()]
-            payload = {"announce": announces, "notes": notes, "locks": locks, "recent_landed": landed}
+            active_handoffs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, workstream, title, status, owner, handoff FROM tasks "
+                    "WHERE status IN ('working','ready','waiting') AND trim(handoff) != '' ORDER BY updated_at DESC LIMIT 10"
+                ).fetchall()
+            ]
+            payload = {
+                "announce": announces,
+                "notes": notes,
+                "locks": locks,
+                "active_handoffs": active_handoffs,
+                "recent_landed": landed,
+            }
             if as_json:
                 return emit(payload, True)
             out: list[str] = ["=== Coordinator Blackboard Context ==="]
@@ -806,6 +1568,10 @@ def main(argv: list[str] | None = None) -> int:
                 out.append("Announcements:")
                 for a in reversed(announces):
                     out.append(f"  [#{a['id']} {a['scope']}] {a['message']}")
+            if active_handoffs:
+                out.append("Active Handoffs:")
+                for h in active_handoffs:
+                    out.append(f"  {h['id']} [{h['workstream']}/{h['status']}]: {h['handoff']}")
             if notes:
                 out.append("Sibling Notes:")
                 for n in reversed(notes):
@@ -820,6 +1586,39 @@ def main(argv: list[str] | None = None) -> int:
                     out.append(f"  {l['task_id']} by {l['author']} ({l['pr_url'] or l['commit_sha'] or '-'}): {l['verification']}")
             print("\n".join(out))
             return 0
+
+        if args.cmd == "inbox":
+            payload = build_inbox_data(conn, title=args.title)
+            if args.html_path:
+                out_path = os.path.abspath(args.html_path)
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                tmp_html = out_path + ".tmp"
+                with open(tmp_html, "w", encoding="utf-8") as hf:
+                    hf.write(render_inbox_html(payload))
+                os.replace(tmp_html, out_path)
+                payload["html_path"] = out_path
+            return emit(payload, as_json, render_inbox_text(payload))
+
+        if args.cmd == "digest":
+            payload = build_digest_data(
+                conn,
+                meta_hours=args.meta_hours,
+                looper_threshold=args.looper_threshold,
+            )
+            if args.only_if_active and not payload["is_active"]:
+                idle_payload = {"emit": False, "reason": "idle"}
+                return emit(idle_payload, as_json, "IDLE: no active work or changes since last digest.")
+            if args.mark_sent or args.mark_meta or args.mark_looper:
+                mark_ts = payload["generated_at"]
+                conn.execute("BEGIN IMMEDIATE")
+                if args.mark_sent:
+                    set_meta(conn, "last_digest_at", mark_ts, mark_ts)
+                if args.mark_meta:
+                    set_meta(conn, "last_meta_check_at", mark_ts, mark_ts)
+                if args.mark_looper:
+                    set_meta(conn, "last_looper_at", mark_ts, mark_ts)
+                conn.execute("COMMIT")
+            return emit(payload, as_json, render_digest_text(payload))
 
         if args.cmd == "lock":
             now = utc_now()
@@ -865,24 +1664,44 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             purge_expired_locks(conn)
             counts = {r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()}
-            open_tasks = [dict(r) for r in conn.execute("SELECT id, workstream, title, status, stage, owner, owned_paths, pr_url, blocked_by FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id").fetchall()]
+            open_tasks = [dict(r) for r in conn.execute("SELECT id, workstream, title, status, stage, owner, owned_paths, pr_url, blocked_by, release_group, verification FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id").fetchall()]
             unblocked = find_unblocked_tasks(conn)
             locks = [dict(r) for r in conn.execute("SELECT * FROM locks ORDER BY resource ASC").fetchall()]
             notes = [dict(r) for r in conn.execute("SELECT id, author, task_id, topic, message FROM notes ORDER BY id DESC LIMIT 5").fetchall()]
             announces = [dict(r) for r in conn.execute("SELECT id, scope, message FROM announce ORDER BY id DESC LIMIT 3").fetchall()]
             ui_items = plain_tasks_ui_items(conn)
+            merged_rows = [t for t in open_tasks if t["status"] == "merged"]
+            release_trains = serialize_trains(group_release_trains(merged_rows))
+            last_looper_at = get_meta(conn, "last_looper_at")
+            if last_looper_at:
+                friction_count = conn.execute(
+                    "SELECT COUNT(*) FROM notes WHERE topic = 'friction' AND created_at > ?",
+                    (last_looper_at,),
+                ).fetchone()[0]
+            else:
+                friction_count = conn.execute(
+                    "SELECT COUNT(*) FROM notes WHERE topic = 'friction'"
+                ).fetchone()[0]
             payload = {
                 "counts": counts,
                 "open_tasks": open_tasks,
                 "unblocked_queued": [u["id"] for u in unblocked],
                 "locks": locks,
+                "release_trains": release_trains,
+                "friction_count": friction_count,
                 "recent_announce": announces,
                 "recent_notes": notes,
                 "tasks_ui": ui_items,
             }
             if as_json:
                 return emit(payload, True)
-            lines = [f"Counts: {counts} | Unblocked queued: {[u['id'] for u in unblocked]} | Active locks: {[l['resource'] for l in locks]}"]
+            lines = [
+                f"Counts: {counts} | Unblocked queued: {[u['id'] for u in unblocked]} "
+                f"| Active locks: {[l['resource'] for l in locks]} | Friction signals: {friction_count}"
+            ]
+            if release_trains:
+                tr_summary = ", ".join(f"{tr['group']}({tr['count']})" for tr in release_trains)
+                lines.append(f"Release trains awaiting deploy: {tr_summary}")
             for t in open_tasks:
                 lines.append(f"  [{t['status']:7}] {t['id']} ({t['workstream']}): {t['title']} — {t['stage']}" + (f" (owner={t['owner']})" if t["owner"] else ""))
             if notes:

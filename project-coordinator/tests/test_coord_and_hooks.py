@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""End-to-end test suite for Project Coordinator coord.py v2 ledger & CLI."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+COORD_PY = os.path.join(REPO_ROOT, "project-coordinator", "scripts", "coord.py")
+
+
+class CoordV2TestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = self.tmpdir.name
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def run_coord(self, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            [sys.executable, COORD_PY, "--root", self.root, *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if expect_ok and proc.returncode != 0:
+            self.fail(f"coord.py {' '.join(args)} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        return proc
+
+    def test_01_fresh_init_and_legacy_v1_migration(self) -> None:
+        # Fresh init
+        res = self.run_coord("--json", "init")
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"])
+        self.assertTrue(os.path.isfile(os.path.join(self.root, ".t3-project", "coord.db")))
+        self.assertTrue(os.path.isfile(os.path.join(self.root, ".t3-project", "board.md")))
+
+        # Legacy v1 DB (missing 5 new columns and meta table)
+        with tempfile.TemporaryDirectory() as v1_root:
+            t3_dir = os.path.join(v1_root, ".t3-project")
+            os.makedirs(t3_dir, exist_ok=True)
+            v1_db = os.path.join(t3_dir, "coord.db")
+            conn = sqlite3.connect(v1_db)
+            conn.executescript(
+                """
+                CREATE TABLE workstreams (
+                    name TEXT PRIMARY KEY,
+                    goal TEXT NOT NULL DEFAULT '',
+                    next_milestone TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    workstream TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    stage TEXT NOT NULL DEFAULT 'queued',
+                    kind TEXT NOT NULL DEFAULT 'assigned',
+                    pool TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    owned_paths TEXT NOT NULL DEFAULT '',
+                    branch TEXT NOT NULL DEFAULT '',
+                    pr_url TEXT NOT NULL DEFAULT '',
+                    thread_ref TEXT NOT NULL DEFAULT '',
+                    blocked_by TEXT NOT NULL DEFAULT '',
+                    requires_deploy INTEGER NOT NULL DEFAULT 0,
+                    verification TEXT NOT NULL DEFAULT '',
+                    deployed_at TEXT,
+                    cancel_reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                INSERT INTO workstreams VALUES ('Core', 'Ship v1', 'Release', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO tasks VALUES (
+                    'T-1', 'Core', 'Legacy task', 'Original detail', 'working', 'building',
+                    'assigned', '', 'worker-a', 'src/', 'feat/legacy', '', '', '', 0, '',
+                    NULL, '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            # Run v2 CLI against legacy v1 DB
+            p_status = subprocess.run(
+                [sys.executable, COORD_PY, "--root", v1_root, "--json", "status"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_status.returncode, 0, p_status.stderr)
+            st = json.loads(p_status.stdout)
+            self.assertEqual(st["counts"].get("working"), 1)
+
+            # Update using new v2 columns on migrated row
+            p_upd = subprocess.run(
+                [
+                    sys.executable, COORD_PY, "--root", v1_root, "--json", "update", "T-1",
+                    "--handoff", "Ready for QA", "--preview-url", "https://example.test/preview",
+                    "--choices", "Approve|Revise", "--release-group", "v1-train",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_upd.returncode, 0, p_upd.stderr)
+            row = json.loads(p_upd.stdout)
+            self.assertEqual(row["title"], "Legacy task")
+            self.assertEqual(row["handoff"], "Ready for QA")
+            self.assertEqual(row["release_group"], "v1-train")
+
+            # Verify meta table exists and works
+            conn = sqlite3.connect(v1_db)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info('tasks')").fetchall()}
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            conn.close()
+            for expected in ("handoff", "preview_url", "media_paths", "choices", "release_group"):
+                self.assertIn(expected, cols)
+            self.assertIn("meta", tables)
+
+    def test_02_sqlite_invariants(self) -> None:
+        self.run_coord("init")
+        self.run_coord("add", "--id", "T-1", "--workstream", "Web", "--title", "Deployable change", "--requires-deploy", "--status", "working")
+
+        # Merged != Done: cannot mark done without --deployed when requires_deploy=1
+        bad_done = self.run_coord("update", "T-1", "--status", "done", expect_ok=False)
+        self.assertEqual(bad_done.returncode, 2)
+
+        # Canceled requires non-empty cancel_reason
+        bad_cancel = self.run_coord("update", "T-1", "--status", "canceled", expect_ok=False)
+        self.assertEqual(bad_cancel.returncode, 2)
+        self.run_coord("update", "T-1", "--status", "canceled", "--cancel-reason", "Superseded by T-2")
+
+        # DELETE trigger blocks silent drops
+        db_path = os.path.join(self.root, ".t3-project", "coord.db")
+        conn = sqlite3.connect(db_path)
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM tasks WHERE id = 'T-1'")
+        conn.close()
+
+    def test_03_quiet_work_note_validation(self) -> None:
+        self.run_coord("init")
+        for spam in ("", "   ", "ok", "got it!", "ACK", "thanks.", "on it", "Roger!", "will do", "acknowledged"):
+            res = self.run_coord("note", "--author", "worker-1", "--message", spam, expect_ok=False)
+            self.assertNotEqual(res.returncode, 0, f"Expected spam note {spam!r} to be rejected")
+            self.assertIn("Quiet-work", res.stderr)
+
+        for topic, msg in (
+            ("friction", "CI cache miss slows builds by 4m"),
+            ("pitfall", "Avoid mutating shared config in parallel tests"),
+            ("reuse", "Use parse_choices helper for option chips"),
+        ):
+            res = self.run_coord("--json", "note", "--author", "worker-1", "--topic", topic, "--message", msg)
+            row = json.loads(res.stdout)
+            self.assertEqual(row["topic"], topic)
+            self.assertEqual(row["message"], msg)
+
+    def test_04_tasks_ui_rollup_and_sanitization(self) -> None:
+        self.run_coord("init")
+        self.run_coord("add", "--id", "T-1", "--workstream", "Core", "--title", "T-1 Pick layout (#42) a1b2c3d", "--status", "waiting", "--stage", "waiting on your design choice for the header navigation bar and footer links")
+        self.run_coord("add", "--id", "T-2", "--workstream", "Core", "--title", "Build sync worker", "--status", "working", "--stage", "implementing")
+        self.run_coord("add", "--id", "T-3", "--workstream", "Core", "--title", "Review API schema", "--status", "ready", "--stage", "ready for review")
+        # 15 merged items in Core -> collapse to 1 rollup row
+        for i in range(4, 19):
+            self.run_coord("add", "--id", f"T-{i}", "--workstream", "Core", "--title", f"Merged slice {i}", "--status", "merged", "--requires-deploy", "--stage", "awaiting deploy")
+        # 1 single merged item in Mobile -> stays individual
+        self.run_coord("add", "--id", "T-19", "--workstream", "Mobile", "--title", "Fix login sheet", "--status", "merged", "--requires-deploy", "--stage", "awaiting deploy")
+
+        res = self.run_coord("tasks-ui")
+        items = json.loads(res.stdout)
+        self.assertLessEqual(len(items), 12)
+        titles = [it["title"] for it in items]
+
+        # Ordering: waiting -> working -> ready -> merged rollup -> single merged
+        self.assertTrue(titles[0].startswith("Core: Pick layout —"))
+        self.assertEqual(items[0]["status"], "pending")
+        # Stage truncated cleanly to <= 60 chars
+        stage_part = titles[0].split(" — ", 1)[1]
+        self.assertLessEqual(len(stage_part), 60)
+        # Zero internal IDs, PR numbers, or SHAs leaked
+        for t in titles:
+            self.assertNotRegex(t, r"\bT-\d+\b")
+            self.assertNotIn("#42", t)
+            self.assertNotIn("a1b2c3d", t)
+
+        self.assertIn("Core: Build sync worker — implementing", titles[1])
+        self.assertIn("Core: Review API schema — ready for review", titles[2])
+        self.assertIn("Core: 15 merged changes — waiting to deploy", titles[3])
+        self.assertEqual(items[3]["status"], "in_progress")
+        self.assertIn("Mobile: Fix login sheet — awaiting deploy", titles[4])
+
+    def test_05_render_board_headings_rollups_and_fields(self) -> None:
+        self.run_coord("init")
+        self.run_coord("workstream", "--name", "Platform", "--goal", "Harden CLI", "--next", "Ship v2")
+        self.run_coord(
+            "add", "--id", "T-1", "--workstream", "Platform", "--title", "Approve color palette",
+            "--status", "waiting", "--stage", "needs decision", "--details", "Dark vs light",
+            "--preview-url", "https://example.test/palette", "--choices", "Approve|Revise|Park",
+        )
+        self.run_coord(
+            "add", "--id", "T-2", "--workstream", "Platform", "--title", "Wire migrations",
+            "--status", "working", "--stage", "coding", "--handoff", "Schema columns added; tests next",
+        )
+        self.run_coord(
+            "add", "--id", "T-3", "--workstream", "Platform", "--title", "Add inbox HTML",
+            "--status", "ready", "--stage", "review", "--verification", "unittest ok",
+            "--handoff", "Verified XSS escaping",
+        )
+        for i in range(10, 16):
+            self.run_coord(
+                "add", "--id", f"T-{i}", "--workstream", "Platform", "--title", f"Merged fix {i}",
+                "--status", "merged", "--requires-deploy", "--verification", "ci green", "--stage", "deploy tonight",
+            )
+        self.run_coord("note", "--author", "worker-a", "--topic", "pitfall", "--message", "Keep SQLite WAL enabled")
+
+        with open(os.path.join(self.root, ".t3-project", "board.md"), encoding="utf-8") as bf:
+            board_md = bf.read()
+        expected_headings = [
+            "## Workstreams (Sub-Projects)",
+            "## Waiting on You",
+            "## Working (Active Ownership & Deployment)",
+            "## Ready for Review (Not Done Yet)",
+            "## Merged (Awaiting Deploy — Not Done Yet)",
+            "## Queued (Sequenced / Pull Pool)",
+            "## Open Gaps",
+            "## Active Hardware / Hotspot Locks",
+            "## Canceled / Deferred (Explicit Exit Only)",
+            "## Done (Fully Verified & Shipped — Latest 15 in View; Full History in coord.db)",
+            "## Recent Blackboard (Announcements & Sibling Notes)",
+        ]
+        for h in expected_headings:
+            self.assertIn(h, board_md)
+
+        # Waiting on You includes preview_url and Options
+        self.assertIn("Preview: https://example.test/palette", board_md)
+        self.assertIn("Options: Approve / Revise / Park", board_md)
+        # Working and Ready surface handoff
+        self.assertIn("Handoff: Schema columns added; tests next", board_md)
+        self.assertIn("Handoff: Verified XSS escaping", board_md)
+        # 6 merged items rolled up into one Release-Train row
+        self.assertIn("T-10..T-15 (6 items)", board_md)
+        self.assertIn("Release train: Platform (6 merged items)", board_md)
+
+    def test_06_inbox_json_text_and_html_security(self) -> None:
+        self.run_coord("init")
+        img_path = os.path.join(self.root, "shot.png")
+        with open(img_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+
+        self.run_coord(
+            "add", "--id", "T-1", "--workstream", "UI", "--title", "T-1 Approve <script>alert(1)</script> header",
+            "--status", "waiting", "--stage", "needs tap", "--details", "Check <b>contrast</b>",
+            "--preview-url", "https://example.test/header", "--media", img_path, "--choices", "Ship|Tweak",
+        )
+        self.run_coord(
+            "add", "--id", "T-2", "--workstream", "UI", "--title", "Review unsafe link",
+            "--status", "ready", "--stage", "review", "--preview-url", "javascript:alert(1)",
+        )
+        for i in range(3, 8):
+            self.run_coord("add", "--id", f"T-{i}", "--workstream", "UI", "--title", f"Merged UI {i}", "--status", "merged", "--requires-deploy")
+
+        html_out = os.path.join(self.root, "inbox.html")
+        res_json = self.run_coord("inbox", "--json", "--html", html_out, "--title", "Demo <Inbox>")
+        payload = json.loads(res_json.stdout)
+        self.assertEqual(len(payload["decisions"]), 2)
+        self.assertEqual(payload["decisions"][0]["choices"], ["Ship", "Tweak"])
+        # Ready task defaults to Approve/Revise/Park when choices unset
+        self.assertEqual(payload["decisions"][1]["choices"], ["Approve", "Revise", "Park"])
+        self.assertEqual(payload["release_trains"][0]["count"], 5)
+        self.assertTrue(os.path.isfile(html_out))
+
+        with open(html_out, encoding="utf-8") as hf:
+            html_text = hf.read()
+        self.assertNotIn("<script>alert(1)</script>", html_text)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_text)
+        self.assertNotIn("javascript:alert(1)", html_text)
+        self.assertIn("https://example.test/header", html_text)
+        self.assertIn(f'<img class="media-img" src="{os.path.abspath(img_path)}"', html_text)
+        self.assertIn("Release Trains Awaiting Deploy", html_text)
+        self.assertIn("progress-fill", html_text)
+
+        # Plain text inbox has no internal IDs in headline lines
+        res_txt = self.run_coord("inbox")
+        self.assertIn("**Options:** Ship / Tweak", res_txt.stdout)
+        self.assertNotRegex(res_txt.stdout, r"\*\*\[UI\] T-1\b")
+
+    def test_07_digest_activity_gate_meta_and_looper(self) -> None:
+        self.run_coord("init")
+        # Empty repo -> idle
+        idle_res = self.run_coord("digest", "--only-if-active", "--json")
+        self.assertEqual(json.loads(idle_res.stdout), {"emit": False, "reason": "idle"})
+        idle_txt = self.run_coord("digest", "--only-if-active")
+        self.assertIn("IDLE:", idle_txt.stdout)
+
+        # Add active work + 2 friction notes + stuck working task (>2h)
+        self.run_coord("add", "--id", "T-1", "--workstream", "Core", "--title", "Active build", "--status", "working", "--stage", "coding")
+        self.run_coord("note", "--author", "w1", "--topic", "friction", "--message", "Flaky fixture setup")
+        self.run_coord("note", "--author", "w2", "--topic", "friction", "--message", "Slow test runner")
+
+        # Backdate T-1 updated_at by 3 hours to exercise stuck-working detection
+        db_path = os.path.join(self.root, ".t3-project", "coord.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE tasks SET updated_at = '2026-01-01T00:00:00Z' WHERE id = 'T-1'")
+        conn.commit()
+        conn.close()
+
+        act_res = self.run_coord("digest", "--only-if-active", "--json", "--mark-sent", "--mark-meta", "--mark-looper")
+        d = json.loads(act_res.stdout)
+        self.assertTrue(d["emit"])
+        self.assertTrue(d["is_active"])
+        self.assertTrue(d["meta_check_due"])
+        self.assertEqual(len(d["meta_prompts"]), 3)
+        self.assertTrue(d["looper_recommended"])
+        kinds = {s["kind"] for s in d["friction_signals"]}
+        self.assertIn("friction_note", kinds)
+        self.assertIn("stuck_working", kinds)
+
+        # Finish T-1, mark sent, then verify next --only-if-active check is idle
+        self.run_coord("land", "T-1", "--author", "w1", "--status", "done", "--handoff", "All green")
+        self.run_coord("digest", "--mark-sent", "--mark-meta", "--mark-looper", "--json")
+        idle_again = self.run_coord("digest", "--only-if-active", "--json")
+        self.assertEqual(json.loads(idle_again.stdout), {"emit": False, "reason": "idle"})
+
+    def test_08_context_handoffs_and_status_fields(self) -> None:
+        self.run_coord("init")
+        self.run_coord("add", "--id", "T-1", "--workstream", "API", "--title", "Add endpoint", "--status", "working", "--handoff", "Route mounted; add rate limit next")
+        self.run_coord("add", "--id", "T-2", "--workstream", "API", "--title", "Merged endpoint", "--status", "merged", "--requires-deploy")
+        self.run_coord("note", "--author", "w1", "--topic", "friction", "--message", "Port collision on parallel runs")
+
+        ctx_json = json.loads(self.run_coord("context", "--json").stdout)
+        self.assertEqual(len(ctx_json["active_handoffs"]), 1)
+        self.assertEqual(ctx_json["active_handoffs"][0]["handoff"], "Route mounted; add rate limit next")
+        ctx_txt = self.run_coord("context").stdout
+        self.assertIn("Active Handoffs:", ctx_txt)
+        self.assertIn("Route mounted; add rate limit next", ctx_txt)
+
+        st_json = json.loads(self.run_coord("status", "--json").stdout)
+        self.assertEqual(st_json["friction_count"], 1)
+        self.assertEqual(len(st_json["release_trains"]), 1)
+        self.assertEqual(st_json["release_trains"][0]["count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
