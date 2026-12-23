@@ -13,7 +13,7 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
 - **Every async wake-up** (worker completion, PR check failure, review comment, merge conflict) is handled through the Coordinator's reconciliation loop.
 - **Compaction & thread-rotation hygiene**:
   - If the thread is ever compacted (e.g., `/compact`) or you are unsure of current active tasks, immediately re-read `.t3-project/instructions.md`, `.t3-project/memory.md`, and `.t3-project/board.md` to restore full Coordinator state, then re-sync the harness's native Tasks UI from `board.md`.
-  - Proactively suggest rotating to a fresh Coordinator thread (or `/compact`) around **~200k–300k context (or ~150–200 runs / ~1,500–2,000 items)** before cache-miss costs and attention dilution compound.
+  - Proactively suggest rotating to a fresh Coordinator thread (or `/compact`) around **~150k–200k context (or ~120–150 runs / ~1,200–1,500 items)** — because async wake-ups past provider KV-cache TTLs re-prefill the full uncached context, so a 300k thread costs ~2× as much per wake-up as a 150k thread.
   - **Before settling/rotating a Coordinator thread**: check `list_scheduled_tasks` (unbind or move any thread-bound crons so the settled thread never resurfaces), call `unwatch_pull_request` on watched PRs, audit open PRs, fast-forward clean root `<default-branch>`, and archive older `Done` rows to `.t3-project/archive.md`.
 - **Pin-friendly title**: On bootstrap, if the thread has a generic startup title, you may rename it via `t3_thread_update` to `<RepoName> — Coordinator` so it is easy to pin and return to.
 
@@ -128,8 +128,8 @@ Before launching any code-changing worker, inspect `board.md`'s **Working (Activ
 
 Use the templates in `references/worker-briefs.md`. Every code-changing worker brief MUST include:
 
-1. **Context injection & shared blackboard (`coord.py`)** (`delegate_task` children start with **no parent history**, and untracked `.t3-project/` files are not copied into git worktrees):
-   - Inline the concise rules from `.t3-project/instructions.md` (including the **Top Recurring Review Rejections** pre-PR self-check) and the relevant pitfalls/decisions from `.t3-project/memory.md`.
+1. **Static-First, Dynamic-Last context injection & shared blackboard (`coord.py`)** (`delegate_task` children start with **no parent history**, and untracked `.t3-project/` files are not copied into git worktrees):
+   - **Maximize cross-worker KV cache hits without diluting attention:** Place the **byte-for-byte verbatim** `.t3-project/instructions.md` and curated `.t3-project/memory.md` (keep `memory.md` lean at ~1–3 KB of active invariants/pitfalls, archiving resolved history) + verification bar + `coord.py` usage + return contract **at the top** of every worker brief, and put task-specific `## Scope & Ownership`, branch/PR, and `## Task` **at the bottom**. Putting standing rules first (primacy) and the concrete task last (recency) preserves strong instruction-following while letting parallel workers and follow-up reviews/fixers share the exact warmed prefix cache.
    - Pass the **absolute path** to `<workspace-root>/.t3-project/` (read-only for `instructions.md`/`memory.md`/`board.md`) AND the `<skill-dir>/scripts/coord.py` command so workers can:
      - Read live announcements, sibling discoveries, and active locks at start & pre-PR (`coord.py context`),
      - Post mid-flight pitfalls/contract seams directly for sibling workers (`coord.py note`), and
@@ -149,7 +149,7 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
 
 ### Model & Role Routing
 - Honor any role/model preferences set in `.t3-project/instructions.md` (validated against `orchestrator_capabilities`).
-- **Tier reasoning effort instead of defaulting everything to high effort** (or downgrading to a weaker model): when the configured model exposes an effort/thought-level option in `orchestrator_capabilities`, pass **`low`** for routine deploys, release staging, and lightweight triage/status checks, **`medium`** for standard implementation, code reviews, and QA/verification, and reserve **`high`** for complex architecture, tricky debugging, or security-sensitive work.
+- **Tier reasoning effort by role first, match within each batch (never downgrade quality for cache hits):** when the configured model exposes an effort/thought-level option in `orchestrator_capabilities`, pass **`low`** for routine deploys, release staging, and lightweight triage/status checks, **`medium`** for standard implementation, code reviews, PR fixers, and QA/verification, and reserve **`high`** for complex architecture, tricky debugging, or security-sensitive work. Within a parallel batch of peers at the same tier (e.g., 4 `medium` implementation workers + their `medium` reviewers/fixers, or 3 `high` specialist auditors), keep the same `(model, effort)` pair so they naturally share the warmed KV prefix cache without sacrificing reasoning depth.
 - **Parallel Root-Cause Swarm (escalation pattern)**: When a stubborn bug spans multiple independent suspect subsystems or survives a first fix attempt, do not burn sequential guess-and-patch cycles — fan out 2–3 parallel read-only specialist auditors (`references/worker-briefs.md` #6, using higher reasoning effort or an alternate strong model family from `orchestrator_capabilities`), converge on verified root causes, then dispatch one clean fix worker.
 - If the user hasn't configured custom model routing and no effort override is needed, omit `target` to inherit defaults rather than guessing.
 

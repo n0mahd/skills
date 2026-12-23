@@ -1,20 +1,19 @@
-# Worker Brief Templates
+# Worker Brief Templates (Static-First, Dynamic-Last for KV Cache Reuse)
 
 Copy and adapt the appropriate template when calling `delegate_task`. Replace `<placeholders>` with concrete values.
+
+> **Prefix-cache rule:** Always put the **byte-for-byte identical static repo prefix FIRST** (verbatim `.t3-project/instructions.md`, curated `.t3-project/memory.md`, blackboard commands, verification bar, and return contract) and put **task-specific dynamic details LAST** (`## Scope & Ownership`, branch/PR, `## Task`). This preserves high attention on both standing rules (primacy) and the concrete task (recency) while letting parallel workers, reviewers, and PR fixers share the warmed KV prefix cache.
 
 ---
 
 ## 1. L1 Implementation Worker (`role: "implementation"`, `isolation: "worktree"` or `"shared"` in multi-repo containers, `mode: "async"`)
 
 ```markdown
-## Task
-<Clear, self-contained description of what to build or fix and what "done" looks like.>
-
 ## Standing Project Rules
-<Paste key rules from .t3-project/instructions.md: target branch, PR policy, coding conventions, approval gates.>
+<Paste `.t3-project/instructions.md` verbatim — identical across every worker in this repo.>
 
-## Relevant Project Memory & Shared Blackboard
-<Paste relevant decisions, invariants, and pitfalls from .t3-project/memory.md.>
+## Project Memory & Shared Blackboard
+<Paste curated `.t3-project/memory.md` (~1–3 KB of active invariants/pitfalls) verbatim — identical across every worker.>
 - Full project notes (read-only, do not hand-edit): `<abs-workspace-root>/.t3-project/`
 - **Shared SQLite blackboard (`coord.py`)** *(auto-discovers `coord.db` from git worktrees; pass `--root <abs-workspace-root>` in multi-repo containers)*:
   - At start & before opening PR: `python3 <skill-dir>/scripts/coord.py context` (check Coordinator announcements, sibling notes, and active locks).
@@ -22,26 +21,11 @@ Copy and adapt the appropriate template when calling `delegate_task`. Replace `<
   - If acquiring a shared hardware/host lock: `python3 <skill-dir>/scripts/coord.py lock <resource> --owner <worker-id> --task <task-id>` (released automatically on `land` or via `unlock`).
   - On completion, log verified result: `python3 <skill-dir>/scripts/coord.py land <task-id> --author <worker-id> --branch <branch> --pr <url> --sha <sha> --verification "..." --proof "..." --status ready`.
 
-## Scope & Ownership
-- **Owned paths/packages**: <e.g. packages/api/src/billing/**, apps/web/src/billing/**>
-- **Shared resource / device lock (if any)**: <e.g. none, or exclusive hold on iOS Simulator / physical device>
-- **Off-limits (active sibling workers)**: <e.g. packages/db/schema/**, apps/web/src/routes.ts> — if you discover you MUST touch an off-limits file, stop and report it rather than editing it.
-- Do not modify `.t3-project/` or unrelated files.
-
-## Pre-PR Self-Check (Top Recurring Rejections)
-<Paste the 3–5 recurring review-rejection items from .t3-project/instructions.md so this PR passes its first review cleanly.>
-
 ## Verification & Real-Target Proof
 Run and verify before reporting done:
-- <exact build/typecheck/lint/test commands>
+- <exact build/typecheck/lint/test commands from instructions.md>
 - **Repo verification skill (if present, e.g. `.agents/skills/verify/SKILL.md`):** Read and run its required proof steps for every surface you touched.
 - **No unit-test-only sign-off on user-visible changes:** If you changed UI, layout, CSS, desktop/mobile apps, overlays, or live runtime behavior, run the real target (app/browser/CLI), capture real screenshots of every affected state, and visually inspect every screenshot before reporting done. Never claim a visual or runtime bug is fixed from unit tests or mocks alone; if the target environment is unavailable, mark Status as `Blocked` or explicitly list what remains unverified.
-
-## Git & PR
-- Branch name: <e.g. feat/billing-webhooks>
-- Commit cleanly with descriptive messages.
-- <Open a draft PR / Open a PR / Leave committed on branch without PR — per instructions.md>
-- Do NOT call `watch_pull_request` (the Coordinator manages PR watching).
 
 ## Sub-agents (Level 2)
 <Choose one:>
@@ -57,6 +41,18 @@ Return:
 5. **Proof of execution**: real-target / visual proof inspected (screenshot paths, live command output, E2E checks) AND anything still unverified
 6. **Memory updates**: any new pitfalls, invariants, or architectural decisions worth remembering (or "None")
 7. **Gaps / Follow-ups / Deploy Notes**: any cross-package seams, missing pieces, post-merge migration/env/deploy steps required, or off-limits changes needed (or "None")
+
+---
+
+## Scope, Ownership & Git (Task-Specific)
+- **Task ID / Worker ID**: `<T-N>` / `<worker-id>`
+- **Owned paths/packages**: <e.g. packages/api/src/billing/**, apps/web/src/billing/**>
+- **Shared resource / device lock (if any)**: <e.g. none, or exclusive hold on iOS Simulator / physical device>
+- **Off-limits (active sibling workers)**: <e.g. packages/db/schema/**, apps/web/src/routes.ts> — if you discover you MUST touch an off-limits file, stop and report it rather than editing it.
+- **Branch & PR**: `<e.g. feat/billing-webhooks>` — commit cleanly, `<open a draft PR / open a PR / leave committed on branch per instructions.md>`. Do NOT modify `.t3-project/` directly and do NOT call `watch_pull_request`.
+
+## Task
+<Clear, self-contained description of what to build or fix and what "done" looks like.>
 ```
 
 ---
@@ -66,40 +62,34 @@ Return:
 Use this to keep the Coordinator's context window clean when mapping monorepo packages, tracing bugs, or checking file overlap before dispatching.
 
 ```markdown
-## Research Goal
-<Question to answer or tasks whose file/package impact needs mapping.>
-
-## Constraints
+## Constraints & Required Output
 - Read-only: do NOT edit any files or change git state.
 - Keep your response concise (under 30 lines).
+- Return:
+  - Relevant packages and exact file/module paths
+  - **Semantic hotspots** (shared contracts, lockfiles, same source files — require serialization) vs. **regenerable/append-only hotspots** (generated docs/codegen, append-only logs — safe to parallelize and regenerate on rebase)
+  - True ordering dependencies vs. independent tasks
+  - Short recommendation on what can run in parallel immediately vs. what must be sequenced
 
-## Required Output
-- Relevant packages and exact file/module paths
-- **Semantic hotspots** (shared contracts, lockfiles, same source files — require serialization) vs. **regenerable/append-only hotspots** (generated docs/codegen, append-only logs — safe to parallelize and regenerate on rebase)
-- True ordering dependencies vs. independent tasks
-- Short recommendation on what can run in parallel immediately vs. what must be sequenced
+## Research Goal
+<Question to answer or tasks whose file/package impact needs mapping.>
 ```
 
 ---
 
 ## 3. L1 Integration & Gap Reviewer (`role: "review"`, `isolation: "shared"`, `mode: "async"`)
 
-Run after a batch of parallel workers finishes (or on any high-risk PR) as a fresh `delegate_task`.
+Run after a batch of parallel workers finishes (or on any high-risk PR) as a fresh `delegate_task`. Start with the exact same verbatim static prefix so reviews share the warmed implementation KV cache when run on the same `(model, effort)`.
 
 ```markdown
-## Review & Gap-Check Goal
-Review the completed workstreams below against the user's goal and check for bugs, conflicts, and cross-package gaps.
+## Standing Project Rules
+<Paste `.t3-project/instructions.md` verbatim — identical to implementation workers for KV cache reuse.>
 
-## Original User Goal
-<Brief restatement of the user's request / milestone.>
+## Project Memory
+<Paste curated `.t3-project/memory.md` verbatim.>
 
-## Completed Workstreams to Inspect
-<List each task ID, branch name, PR URL, and 1-line summary.>
-
-## Standing Rules & Memory
-<Paste key invariants/pitfalls from instructions.md and memory.md.>
-
-## What to Check (Read-Only)
+## Review Checklist & Constraints (Read-Only)
+- Read-only review: do NOT edit files or push commits. Report only concrete, verified findings with exact file/line or branch references.
 1. **Correctness & regressions**: logic bugs, edge cases, missing error handling, weak tests.
 2. **Architectural fit (no hacky workarounds)**: Is the feature/fix built the same clean way as sibling features, or is it stacking a brittle workaround on top of an architectural mismatch?
 3. **Real-target & visual proof (BLOCKING for user-visible changes)**: Did the worker run the repo's verification skill (`$verify` if present) and actually verify the real target (screenshots visually inspected, live app/browser run, or E2E)? If a UI, layout, desktop/mobile app, overlay, or runtime PR only ran unit tests/mocks with no real executed proof, return **`Needs Fixes`** — NEVER `Ready`.
@@ -107,15 +97,17 @@ Review the completed workstreams below against the user's goal and check for bug
 5. **Merge conflict risk**: shared files modified by multiple branches.
 6. **Rule compliance**: adherence to repo conventions and project instructions.
 
-## Constraints
-- Read-only review: do NOT edit files or push commits.
-- Report only concrete, verified findings with exact file/line or branch references.
-
 ## Required Output
 - **Blocking issues / bugs** (must fix before merge — including missing real-target/visual proof)
 - **Architectural fit & cross-task gaps** (workarounds or missing pieces between workstreams)
 - **Merge conflict hotspots** (which branches collide on which files)
 - **Verdict**: Ready | Needs Fixes
+
+---
+
+## Review Target (Task-Specific)
+- **Original User Goal**: <Brief restatement of the user's request / milestone.>
+- **Completed Workstreams to Inspect**: <List each task ID, branch name, PR URL, and 1-line summary.>
 ```
 
 ---
@@ -125,22 +117,23 @@ Review the completed workstreams below against the user's goal and check for bug
 Use when `watch_pull_request` wakes the Coordinator on CI failures, review feedback, or merge conflicts.
 
 ```markdown
-## Task
-Fix the CI failures / review comments / merge conflicts on PR <PR URL> (branch `<branch>`).
+## Standing Project Rules
+<Paste `.t3-project/instructions.md` verbatim — shares KV cache with implementation & review workers.>
 
-## What Failed or Was Requested
-<Paste exact failing check summary, review comments, or conflict details.>
+## Project Memory
+<Paste curated `.t3-project/memory.md` verbatim.>
 
-## Instructions
+## PR Fixer Instructions & Required Final Report (under 20 lines)
 - Check out `<branch>` in your worktree (`git fetch origin <branch> && git checkout -B <branch> origin/<branch>`).
 - Address every item cleanly, run verification commands, commit, and push to `<branch>`.
 - Do NOT force-push unless explicitly approved. Do NOT call `watch_pull_request`.
+- Return: fixed items, verification results, new head SHA, and any review comments needing a product decision.
 
-## Verification
-- <exact commands>
+---
 
-## Required Final Report (under 20 lines)
-- Fixed items, verification results, new head SHA, and any review comments that need a product decision from the user.
+## Target PR & Failures (Task-Specific)
+- **PR / Branch**: <PR URL> / `<branch>`
+- **What Failed or Was Requested**: <Paste exact failing check summary, review comments, or conflict details.>
 ```
 
 ---
@@ -150,58 +143,63 @@ Fix the CI failures / review comments / merge conflicts on PR <PR URL> (branch `
 Use before dispatching production code for net-new or multi-screen UI flows so the user can click through the experience on mobile/desktop first.
 
 ```markdown
-## Prototype Goal
-Build a high-fidelity, clickable interactive prototype for <feature / user journey> so the user can test and approve the UX before production coding begins.
+## Standing Project Rules
+<Paste `.t3-project/instructions.md` verbatim.>
 
-## End-to-End Navigation & Fidelity Requirements
+## End-to-End Navigation, Fidelity & Constraints
 - **Entry points from existing app surfaces**: Wire realistic navigation from existing screens (e.g., Home, Settings, active detail view) — never deliver an isolated screen detached from how users actually reach and exit it.
 - **Interactive states**: Include primary happy path, toggle/settings states, empty/loading states, and theme/RTL/viewport toggles relevant to the app.
 - **Real visual verification**: Render and inspect at target viewport sizes (including mobile width, zero horizontal overflow, zero console errors, all custom fonts loaded).
 - **Shareable preview**: Publish or serve a live clickable preview URL reachable from the user's phone/desktop (never localhost-only).
-
-## Constraints
 - Keep prototype files strictly in the designated prototype/cache directory; do not modify production app code.
 - Keep your final report under 20 lines with the live preview URL, covered journeys, and open UX decisions for the user.
+
+---
+
+## Prototype Goal (Task-Specific)
+<Build a high-fidelity, clickable interactive prototype for <feature / user journey>.>
 ```
 
 ---
 
 ## 6. L1 Parallel Root-Cause Specialist Auditor (`role: "research"`, `isolation: "shared"`, `mode: "async"`)
 
-Fan out 2–3 of these in parallel (each owning one disjoint subsystem) when a hard bug spans multiple subsystems or survived an initial fix attempt.
+Fan out 2–3 of these in parallel on the **same `(model, effort)`** (each owning one disjoint subsystem) when a hard bug spans multiple subsystems or survived an initial fix attempt. Sharing the identical top prefix lets Auditors 2–3 hit the KV cache warmed by Auditor 1.
 
 ```markdown
-## Subsystem Audit Target
-You are a **read-only root-cause auditor** for `<specific subsystem — e.g. touch driver / auth refresh / USB power domain>`. Do NOT edit files, push commits, or spawn sub-agents.
+## Standing Project Rules & Shared Context
+<Paste `.t3-project/instructions.md` and curated `.t3-project/memory.md` verbatim — identical across all sibling auditors.>
 
-## Observed Symptoms & Context
-<Exact user-observed symptoms, recent commits/regressions, and pointers to relevant logs or `.t3-project/memory.md`.>
-
-## What to Prove
+## Audit Protocol (Read-Only)
+You are a **read-only root-cause auditor**. Do NOT edit files, push commits, or spawn sub-agents.
 1. Pinpoint the exact root cause (file, line, commit, or protocol/state mismatch) — distinguish verified facts from hypotheses.
-2. Identify the smallest clean architectural fix (no brittle workarounds) and any interactions with sibling subsystems (`<list sibling auditor scopes>`).
+2. Identify the smallest clean architectural fix (no brittle workarounds) and any interactions with sibling subsystems.
 3. Specify the exact real-target verification check that proves the fix worked.
+- **Required Final Report (under 20 lines)**: verified root cause (file/line/commit evidence), minimal clean fix, verification check, and confidence level.
 
-## Required Final Report (under 20 lines)
-- **Root cause (verified)** with exact file/line/commit evidence
-- **Minimal clean fix**
-- **Verification check** & **confidence level**
+---
+
+## Subsystem Audit Target (Task-Specific)
+- **Owned subsystem**: `<specific subsystem — e.g. touch driver / auth refresh / USB power domain>`
+- **Sibling auditor scopes**: `<list sibling scopes>`
+- **Observed symptoms & pointers**: <Exact user-observed symptoms, recent commits/regressions, and log pointers.>
 ```
 
 ---
 
 ## 7. L1 Pull-Worker Batch Swarm Member (`role: "implementation"`, `isolation: "worktree"`, `mode: "async"`)
 
-Opt-in for decomposable high-fanout waves (5+ independent subtasks seeded into `coord.db` with `--kind subtask --pool <wave-slug>`). Spawn `K=2–4` workers in parallel to drain the pool without waking the Coordinator on every subtask.
+Opt-in for decomposable high-fanout waves (5+ independent subtasks seeded into `coord.db` with `--kind subtask --pool <wave-slug>`). Spawn `K=2–4` workers on the **same `(model, effort)`** so they share the warmed prefix cache AND stay warm across multiple sequential subtasks in one continuous thread.
 
 ```markdown
-## Batch Queue Worker Assignment
-You are **Batch Worker `<worker-id>`** draining subtask pool `<wave-slug>` via `<skill-dir>/scripts/coord.py` (workspace root: `<abs-workspace-root>`). Do NOT spawn sub-agents and do NOT hand-edit `.t3-project/board.md`.
+## Standing Project Rules
+<Paste `.t3-project/instructions.md` verbatim — identical across all batch workers.>
 
-## Standing Rules & Verification Bar
-<Paste key rules, verification commands, and Top Recurring Review Rejections from .t3-project/instructions.md.>
+## Project Memory
+<Paste curated `.t3-project/memory.md` verbatim.>
 
 ## Claim -> Build -> Verify -> Land Loop
+You are a **Batch Queue Worker** draining a seeded subtask pool via `<skill-dir>/scripts/coord.py`. Do NOT spawn sub-agents and do NOT hand-edit `.t3-project/board.md`.
 Repeat until `coord.py claim` returns `{"claimed": null}`:
 1. **Check blackboard**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> context --pool <wave-slug>`
 2. **Claim atomically**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> --json claim --owner <worker-id> --pool <wave-slug>` (if `claimed` is `null`, stop and report summary).
@@ -210,7 +208,11 @@ Repeat until `coord.py claim` returns `{"claimed": null}`:
 5. **Share discoveries**: If you hit a reusable pitfall or contract quirk, post `coord.py note --author <worker-id> --task <task-id> --topic pitfall --message "..."`.
 6. **Land**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> land <task-id> --author <worker-id> --branch <branch> --pr <pr-url> --sha <sha> --verification "<summary>" --proof "<proof>" --status ready`.
    - If blocked on a product decision or off-limits conflict, run `coord.py update <task-id> --status waiting --stage "needs decision" --details "<why>"`, post a `note`, and move on to the next claimable subtask.
+- **Required Final Report (under 25 lines)**: list every `<task-id>` landed (branch, PR URL, verification summary), any `<task-id>` moved to `waiting`, and key notes posted to the blackboard.
 
-## Required Final Report (under 25 lines)
-List every `<task-id>` landed (branch, PR URL, verification summary), any `<task-id>` moved to `waiting`, and key notes posted to the blackboard.
+---
+
+## Batch Worker Assignment (Task-Specific)
+- **Worker ID**: `<worker-id>`
+- **Pool / Workspace Root**: `<wave-slug>` / `<abs-workspace-root>`
 ```

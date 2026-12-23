@@ -35,8 +35,8 @@ UNDEPLOYED_RE = re.compile(
     r"|\bnot\s+(?:yet\s+)?deployed\b|\bundeployed\b|\bafter\s+merge\b)",
     re.IGNORECASE,
 )
-IDLE_TOKENS, IDLE_TURNS = (250_000, 450_000, 700_000), (150, 250, 400)
-BUSY_TOKENS, BUSY_TURNS = (350_000, 550_000, 750_000), (200, 300, 450)
+IDLE_TOKENS, IDLE_TURNS = (180_000, 320_000, 500_000), (120, 200, 320)
+BUSY_TOKENS, BUSY_TURNS = (250_000, 400_000, 600_000), (160, 260, 400)
 
 
 def allow(is_ag: bool) -> int:
