@@ -54,14 +54,47 @@ def summarize(t3dir: str) -> tuple[bool, str]:
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
             groups: dict[str, list[str]] = {}
-            for tid, st in conn.execute("SELECT id, status FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id").fetchall():
-                groups.setdefault(st, []).append(tid)
+            merged_trains: set[str] = set()
+            merged_count = 0
+            cols = {r[1] for r in conn.execute("PRAGMA table_info('tasks')").fetchall()}
+            if "release_group" in cols:
+                for tid, st, ws, rg in conn.execute(
+                    "SELECT id, status, workstream, release_group FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id"
+                ).fetchall():
+                    groups.setdefault(st, []).append(tid)
+                    if st == "merged":
+                        merged_count += 1
+                        merged_trains.add((rg or ws or "default").strip() or "default")
+            else:
+                for tid, st in conn.execute(
+                    "SELECT id, status FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id"
+                ).fetchall():
+                    groups.setdefault(st, []).append(tid)
+                    if st == "merged":
+                        merged_count += 1
             locks = [f"{r}({o})" for r, o in conn.execute("SELECT resource, owner FROM locks WHERE expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now')").fetchall()]
             notes = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+            friction = 0
+            try:
+                has_meta = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is not None
+                last_looper = ""
+                if has_meta:
+                    row = conn.execute("SELECT value FROM meta WHERE key = 'last_looper_at'").fetchone()
+                    last_looper = (row[0] or "") if row else ""
+                if last_looper:
+                    friction = conn.execute("SELECT COUNT(*) FROM notes WHERE topic = 'friction' AND created_at > ?", (last_looper,)).fetchone()[0]
+                else:
+                    friction = conn.execute("SELECT COUNT(*) FROM notes WHERE topic = 'friction'").fetchone()[0]
+            except Exception:
+                friction = 0
             conn.close()
             parts = [f"{k}: {', '.join(v)}" for k, v in groups.items()]
+            if merged_count:
+                parts.append(f"Release trains: {len(merged_trains) or 1} ({merged_count} merged)")
             if locks:
                 parts.append(f"Locks: {', '.join(locks)}")
+            if friction:
+                parts.append(f"Friction signals: {friction}")
             if notes:
                 parts.append(f"Blackboard notes: {notes}")
             return (True, " | ".join(parts) if parts else "No open tasks in coord.db.")
@@ -125,11 +158,11 @@ def main() -> int:
         f"Current snapshot: {summary}\n"
         "If this thread is running as a Project Coordinator:\n"
         f"{first}\n"
-        "2. Atomic ledger & blackboard: record every ask before dispatch (`coord.py add`); use `announce` / `note` / `lock` so sibling workers share live context.\n"
+        "2. Atomic ledger & Quiet-Work blackboard: record every ask before dispatch (`coord.py add`), use `--handoff` on `land`, and keep `note` strictly for `pitfall`/`contract`/`reuse`/`friction` (no ACKs).\n"
         "3. Stay lean: delegate code edits, >25 KB reads, builds/tests, and CI SSH debugging.\n"
-        "4. Merged != Done: keep merged tasks awaiting deploy in `merged` (`in_progress` in Tasks UI) until live deploy succeeds.\n"
+        "4. Merged != Done: keep merged tasks awaiting deploy in `merged` (`in_progress` in Tasks UI; 2+ auto-roll up per train) until live deploy succeeds.\n"
         f"{voice}\n"
-        "6. Fast-forward clean root `<default-branch>` after every merge (single-repo) and sweep unblocked queued tasks.\n"
+        "6. Rhythm & Looper: use `coord.py inbox` for quick-reply decisions, `coord.py digest --only-if-active` for 2h Meta zoom-outs & Automated Looper dispatch, and fast-forward clean root after every merge.\n"
         "7. Restart/supersede safety: ALWAYS call `task_cancel` on superseded/zombie `taskId`s before launching replacements on shared hosts/hardware."
     )
     if is_ag:

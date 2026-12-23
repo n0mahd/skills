@@ -8,18 +8,19 @@
 | :--- | :--- | :--- | :--- | :--- |
 
 ## Waiting on You
-_Nothing currently blocked on user input._
+_Nothing currently blocked on user input._ *(When populated, includes `Options:` quick-reply chips and `Preview:` URLs; render visual cards via `coord.py inbox --html`.)*
 
 ## Working (Active Ownership & Deployment)
-| ID | Workstream | Task | Stage | Owned Paths / Resources | Branch / PR | Delegate / Thread | Notes |
+| ID | Workstream | Task | Stage | Owned Paths / Resources | Branch / PR | Delegate / Thread | Notes / Handoff |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 
 ## Ready for Review (Not Done Yet)
-| ID | Workstream | Task | PR | Tests & Real-Target Proof | Review Status | Next Gate |
+| ID | Workstream | Task | PR | Tests, Proof & Handoff | Review Status | Next Gate |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 
 ## Merged (Awaiting Deploy — Not Done Yet)
-| ID | Workstream | Task | PR / Commit | Verification Proof | Deploy Task / Next Gate |
+_2+ merged items in the same workstream/release group auto-roll up into a single Release-Train row._
+| ID | Workstream | Task / Release Train | PR / Commit | Verification Proof | Deploy Task / Next Gate |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 
 ## Queued (Sequenced / Blocked)

@@ -1,11 +1,24 @@
 #!/bin/sh
-# Ultra-fast (~7ms) POSIX sh pre-filter before launching Python.
-# Usage: fast-wrapper.sh <guard-script.py>
-# Immediately exits (0ms Python startup) for git worktrees and repos without `.t3-project/`.
-GUARD="${1:-}"
-if [ -z "$GUARD" ]; then
+# Ultra-fast (~2-7ms) POSIX sh pre-filter before launching Python.
+# Usage:
+#   fast-wrapper.sh <guard-script.py>           (legacy per-script mode)
+#   fast-wrapper.sh <event-name>                (single-entrypoint event mode)
+#   MIXTAPE_HOOK_EVENT=<event> fast-wrapper.sh  (hook-manager env mode)
+# Immediately exits (0ms Python startup) for Antigravity inner PreInvocation calls,
+# git worktrees (/.t3/worktrees/*), and repos without `.t3-project/`.
+TARGET="${MIXTAPE_HOOK_EVENT:-${1:-}}"
+if [ -z "$TARGET" ]; then
   exit 0
 fi
+
+case "$TARGET" in
+  session-start|SessionStart) GUARD="drift-guard.py" ;;
+  user-prompt|UserPromptSubmit|BeforeAgent|PreInvocation) GUARD="cadence-refresh.py" ;;
+  pre-tool-use|PreToolUse) GUARD="stay-clean.py" ;;
+  stop|Stop) GUARD="task-sync.py" ;;
+  *.py) GUARD="$TARGET" ;;
+  *) exit 0 ;;
+esac
 
 INPUT=$(cat)
 
@@ -17,6 +30,18 @@ fast_exit() {
   esac
   exit 0
 }
+
+# Pure-sh fast-exit for Antigravity PreInvocation inner tool calls (invocationNum != 0).
+if [ "$GUARD" = "cadence-refresh.py" ]; then
+  case "$INPUT" in
+    *'"invocationNum"'*)
+      INV_NUM=$(printf '%s' "$INPUT" | sed -n 's/.*"invocationNum"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      if [ -n "$INV_NUM" ] && [ "$INV_NUM" != "0" ]; then
+        fast_exit
+      fi
+      ;;
+  esac
+fi
 
 DIR_CAND=$(printf '%s' "$INPUT" | sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
 if [ -z "$DIR_CAND" ]; then

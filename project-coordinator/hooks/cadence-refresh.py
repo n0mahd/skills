@@ -124,7 +124,8 @@ def main() -> int:
         f"[Coordinator Periodic Alignment Refresh — Turn {next_turn}]\n{gl}"
         "Quick drift check:\n"
         f"{vl}"
-        "- Ledger & blackboard: use `coord.py`, keep `Merged != Done`, sync plain-English Tasks UI (`coord.py tasks-ui`), broadcast shifts via `coord.py announce`.\n"
+        "- Ledger & Quiet-Work: use `coord.py`, keep `Merged != Done`, sync Tasks UI (`coord.py tasks-ui`, release-train rollups), require `--handoff` on `land` (no-ACK notes), and use `coord.py inbox` for decisions.\n"
+        "- Rhythm & Looper: check `coord.py digest --only-if-active` for 2h Meta zoom-outs and Automated Looper triggers when friction accumulates.\n"
         "- Stay lean & safe: delegate code edits, large reads, builds/tests, and CI SSH debugging; `task_cancel` superseded tasks before replacing on shared hardware."
     )
     if is_ag:

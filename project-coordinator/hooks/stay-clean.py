@@ -204,7 +204,7 @@ def is_coordinator_session(transcript_path: str) -> bool:
                 return True
             if cname in EDIT_TOOLS and ".t3-project/board.md" in blob:
                 return True
-            if cname in SHELL_TOOLS and "coord.py" in blob and any(k in blob for k in (" init", " add ", " status", " announce")):
+            if cname in SHELL_TOOLS and "coord.py" in blob and any(k in blob for k in (" init", " add ", " status", " announce", " inbox", " digest")):
                 return True
     return False
 

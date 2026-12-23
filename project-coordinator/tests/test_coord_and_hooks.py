@@ -350,5 +350,272 @@ class CoordV2TestCase(unittest.TestCase):
         self.assertEqual(st_json["release_trains"][0]["count"], 1)
 
 
+HOOKS_DIR = os.path.join(REPO_ROOT, "project-coordinator", "hooks")
+FAST_WRAPPER = os.path.join(HOOKS_DIR, "fast-wrapper.sh")
+
+
+class HooksE2ETestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = self.tmpdir.name
+        # Initialize a clean coordinator repo fixture
+        proc = subprocess.run(
+            [sys.executable, COORD_PY, "--root", self.root, "init"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(os.path.join(self.root, ".t3-project", "instructions.md"), "w", encoding="utf-8") as f:
+            f.write("# Project Instructions\n\n## Goal\nShip clean v2 coordinator.\n\n- **Reporting style**: `pm-plain-english`\n")
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def run_coord(self, *args: str) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            [sys.executable, COORD_PY, "--root", self.root, *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"coord.py {' '.join(args)} failed: {proc.stderr}")
+        return proc
+
+    def run_wrapper(
+        self,
+        payload: dict,
+        arg: str | None = None,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = ["/bin/sh", FAST_WRAPPER]
+        if arg is not None:
+            cmd.append(arg)
+        env = os.environ.copy()
+        env.pop("MIXTAPE_HOOK_EVENT", None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            cmd,
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+
+    def write_transcript(self, entries: list[dict]) -> str:
+        path = os.path.join(self.root, "transcript.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            for e in entries:
+                f.write(json.dumps(e) + "\n")
+        return path
+
+    def test_09_fast_wrapper_legacy_and_event_dispatch(self) -> None:
+        payload = {"hookEventName": "SessionStart", "cwd": self.root}
+        # Legacy positional script name
+        r_legacy = self.run_wrapper(payload, arg="drift-guard.py")
+        self.assertEqual(r_legacy.returncode, 0, r_legacy.stderr)
+        out_legacy = json.loads(r_legacy.stdout)
+        self.assertIn("injectSteps", out_legacy)
+
+        # Single-entrypoint event positional arg
+        r_arg = self.run_wrapper(payload, arg="session-start")
+        self.assertEqual(r_arg.returncode, 0, r_arg.stderr)
+        self.assertEqual(json.loads(r_arg.stdout), out_legacy)
+
+        # Single-entrypoint MIXTAPE_HOOK_EVENT env var
+        r_env = self.run_wrapper(payload, env_extra={"MIXTAPE_HOOK_EVENT": "session-start"})
+        self.assertEqual(r_env.returncode, 0, r_env.stderr)
+        self.assertEqual(json.loads(r_env.stdout), out_legacy)
+
+    def test_10_fast_wrapper_preinvocation_worktree_and_non_coord_sh_fast_exit(self) -> None:
+        # Put a failing fake python3 first in PATH to prove Python is NEVER launched on fast-exit
+        fake_bin = os.path.join(self.root, "fake-bin")
+        os.makedirs(fake_bin, exist_ok=True)
+        fake_py = os.path.join(fake_bin, "python3")
+        with open(fake_py, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho 'PYTHON_SHOULD_NOT_RUN' >&2\nexit 99\n")
+        os.chmod(fake_py, 0o755)
+        env_fail_py = {"PATH": fake_bin + os.pathsep + os.environ.get("PATH", "")}
+
+        # 1) Antigravity PreInvocation with invocationNum != 0 (both legacy and env-dispatch)
+        pre_inv = {"hookEventName": "PreInvocation", "invocationNum": 3, "cwd": self.root}
+        for arg, extra in (("cadence-refresh.py", {}), (None, {"MIXTAPE_HOOK_EVENT": "user-prompt"})):
+            env = {**env_fail_py, **extra}
+            r = self.run_wrapper(pre_inv, arg=arg, env_extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "{}")
+            self.assertNotIn("PYTHON_SHOULD_NOT_RUN", r.stderr)
+
+        # 2) Git worktree path (/.t3/worktrees/foo)
+        wt_dir = os.path.join(self.root, ".t3", "worktrees", "foo")
+        os.makedirs(wt_dir, exist_ok=True)
+        r_wt = self.run_wrapper(
+            {"hookEventName": "PreToolUse", "cwd": wt_dir, "toolCall": {"name": "edit_file", "args": {}}},
+            arg="pre-tool-use",
+            env_extra=env_fail_py,
+        )
+        self.assertEqual(r_wt.returncode, 0, r_wt.stderr)
+        self.assertEqual(r_wt.stdout.strip(), "{}")
+
+        # 3) Non-coordinator directory (no .t3-project/)
+        with tempfile.TemporaryDirectory() as plain_dir:
+            r_plain = self.run_wrapper(
+                {"hookEventName": "SessionStart", "cwd": plain_dir},
+                arg="session-start",
+                env_extra=env_fail_py,
+            )
+            self.assertEqual(r_plain.returncode, 0, r_plain.stderr)
+            self.assertEqual(r_plain.stdout.strip(), "{}")
+
+    def test_11_drift_guard_release_trains_and_friction(self) -> None:
+        self.run_coord("add", "--id", "T-1", "--workstream", "Web", "--title", "Merged A", "--status", "merged", "--requires-deploy", "--release-group", "train-a")
+        self.run_coord("add", "--id", "T-2", "--workstream", "Web", "--title", "Merged B", "--status", "merged", "--requires-deploy", "--release-group", "train-a")
+        self.run_coord("add", "--id", "T-3", "--workstream", "Mobile", "--title", "Merged C", "--status", "merged", "--requires-deploy", "--release-group", "train-b")
+        self.run_coord("note", "--author", "w1", "--topic", "friction", "--message", "Flaky browser startup")
+        self.run_coord("note", "--author", "w2", "--topic", "friction", "--message", "Slow dependency install")
+
+        r = self.run_wrapper({"hookEventName": "SessionStart", "cwd": self.root}, arg="session-start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        msg = json.loads(r.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Release trains: 2 (3 merged)", msg)
+        self.assertIn("Friction signals: 2", msg)
+        self.assertIn("Quiet-Work", msg)
+        self.assertIn("Looper", msg)
+
+        # Marking looper cooldown clears older friction signals from the drift snapshot
+        self.run_coord("digest", "--mark-looper", "--json")
+        r2 = self.run_wrapper({"hookEventName": "SessionStart", "cwd": self.root}, arg="session-start")
+        msg2 = json.loads(r2.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("Friction signals:", msg2)
+
+    def test_12_stay_clean_guards_and_coord_commands(self) -> None:
+        tr = self.write_transcript([{"type": "USER_INPUT", "content": "/project-coordinator start"}])
+
+        # 1) Direct product edit -> denied
+        r_edit = self.run_wrapper(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": self.root,
+                "transcriptPath": tr,
+                "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(self.root, "app.py")}},
+            },
+            arg="pre-tool-use",
+        )
+        self.assertEqual(json.loads(r_edit.stdout)["decision"], "deny")
+
+        # 2) Hand-editing board.md while coord.db active -> denied
+        r_board = self.run_wrapper(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": self.root,
+                "transcriptPath": tr,
+                "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(self.root, ".t3-project", "board.md")}},
+            },
+            arg="pre-tool-use",
+        )
+        self.assertEqual(json.loads(r_board.stdout)["decision"], "deny")
+
+        # 3) coord.py digest & coord.py inbox -> allowed
+        for sub in ("digest --only-if-active --json", "inbox --json"):
+            r_cmd = self.run_wrapper(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": self.root,
+                    "transcriptPath": tr,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": f"python3 coord.py {sub}"}},
+                },
+                arg="pre-tool-use",
+            )
+            self.assertEqual(json.loads(r_cmd.stdout), {})
+
+        # 4) Tasks UI internal ID jargon -> denied
+        r_jargon = self.run_wrapper(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": self.root,
+                "transcriptPath": tr,
+                "toolCall": {"name": "update_steps", "args": {"steps": [{"title": "T-12 Fix login (#42)", "status": "in_progress"}]}},
+            },
+            arg="pre-tool-use",
+        )
+        self.assertEqual(json.loads(r_jargon.stdout)["decision"], "deny")
+
+        # 5) Tasks UI Merged != Done violation -> denied
+        r_premature = self.run_wrapper(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": self.root,
+                "transcriptPath": tr,
+                "toolCall": {"name": "update_steps", "args": {"steps": [{"title": "Login polish — awaiting deploy", "status": "done"}]}},
+            },
+            arg="pre-tool-use",
+        )
+        self.assertEqual(json.loads(r_premature.stdout)["decision"], "deny")
+
+        # 6) Clean Tasks UI -> allowed
+        r_clean = self.run_wrapper(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": self.root,
+                "transcriptPath": tr,
+                "toolCall": {"name": "update_steps", "args": {"steps": [{"title": "Login polish — waiting to deploy", "status": "in_progress"}]}},
+            },
+            arg="pre-tool-use",
+        )
+        self.assertEqual(json.loads(r_clean.stdout), {})
+
+    def test_13_cadence_refresh_turn_20(self) -> None:
+        # 18 prior turns -> next turn is 19 -> silent
+        entries = [{"type": "USER_INPUT", "content": "/project-coordinator go"}] + [
+            {"type": "USER_INPUT", "content": f"msg {i}"} for i in range(17)
+        ]
+        tr19 = self.write_transcript(entries)
+        r19 = self.run_wrapper(
+            {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr19},
+            arg="user-prompt",
+        )
+        self.assertEqual(json.loads(r19.stdout), {})
+
+        # 19 prior turns -> next turn is 20 -> fires refresh
+        entries.append({"type": "USER_INPUT", "content": "msg 18"})
+        tr20 = self.write_transcript(entries)
+        r20 = self.run_wrapper(
+            {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr20},
+            arg="user-prompt",
+        )
+        msg = json.loads(r20.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Turn 20", msg)
+        self.assertIn("Quiet-Work", msg)
+        self.assertIn("Looper", msg)
+
+    def test_14_task_sync_stop_enforcement(self) -> None:
+        # Mutated coord.py without syncing Tasks UI -> Stop hook returns continue
+        tr_unsynced = self.write_transcript([
+            {"type": "USER_INPUT", "content": "/project-coordinator add task"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 coord.py add --workstream Web --title 'Fix nav'"}}]},
+        ])
+        r_block = self.run_wrapper(
+            {"hookEventName": "Stop", "cwd": self.root, "transcriptPath": tr_unsynced, "terminationReason": "NO_TOOL_CALL"},
+            arg="stop",
+        )
+        out_block = json.loads(r_block.stdout)
+        self.assertEqual(out_block["decision"], "continue")
+        self.assertIn("coord.py tasks-ui", out_block["reason"])
+
+        # Synced Tasks UI afterward -> Stop hook allows
+        tr_synced = self.write_transcript([
+            {"type": "USER_INPUT", "content": "/project-coordinator add task"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 coord.py add --workstream Web --title 'Fix nav'"}}]},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "update_steps", "args": {"steps": [{"title": "Fix nav — queued next", "status": "pending"}]}}]},
+        ])
+        r_ok = self.run_wrapper(
+            {"hookEventName": "Stop", "cwd": self.root, "transcriptPath": tr_synced, "terminationReason": "NO_TOOL_CALL"},
+            arg="stop",
+        )
+        self.assertEqual(json.loads(r_ok.stdout), {})
+
+
 if __name__ == "__main__":
     unittest.main()

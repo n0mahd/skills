@@ -11,6 +11,10 @@
 - **Default branch**: `main` (remote: `origin`; for `multi-repo-container`, list each child repo, branch, and upstream remote below)
 - **Delivery mode**: `<pr-auto-merge-when-verified | pr-user-approval | local-ff-merge | upstream-pr>`
 - **Reporting style**: `<pm-plain-english | technical-concise>` *(default: `pm-plain-english` — plain English grouped by Workstream, zero SHAs/IDs/file paths; use `technical-concise` only for low-level kernel/hardware bring-up)*
+- **WIP ceiling**: Flat Lead + Workers (`<=8–10` active workers max; `1–2` active workstreams/WIP branches at a time)
+- **Fix-forward policy**: `strict` for auth, payments, data-loss, security, and privacy; `fix-forward` default for low-risk UI/internal polish (ship small follow-up fixes rather than burning cycles reverting/rebuilding)
+- **Quiet-work & DRY discipline**: Strict No-ACK blackboard (`coord.py note` strictly for `pitfall`, `contract`, `reuse`, `friction`), concise 1–3 bullet `--handoff` on `coord.py land`, and reuse existing helpers (log new shared helpers with `--topic reuse`)
+- **Scheduled rhythm & automated Looper**: Activity-gated periodic digest (`coord.py digest --only-if-active`, silent when idle), 2-hour Meta zoom-out (`--mark-meta`), optional 24-hour Daily Sweep, and automated Looper dispatch (max 1 active) when `looper_recommended: true` (`--mark-looper`)
 - **Machine topology**:
   - Coordinator / build host: `<e.g. build-server (headless)>`
   - Live user UI / deploy targets: `<e.g. laptop desktop, production host, physical device — never confuse headless coordinator host with user's live machine>`

@@ -2,15 +2,20 @@
 
 Agent harnesses (Claude Code, Codex, Antigravity) intentionally do **not** auto-register executable hooks from inside a skill folder. These companion scripts ship alongside the skill so anyone can opt in and enable mechanical guardrails in under a minute.
 
-Every hook is fronted by `fast-wrapper.sh` (~7 ms POSIX `sh` fast-exit): non-Coordinator repos and git worktrees (`/.t3/worktrees/*`) exit immediately without starting Python.
+Every hook is fronted by `fast-wrapper.sh` (~2–7 ms POSIX `sh` fast-exit): Antigravity inner `PreInvocation` calls (`invocationNum != 0`), non-Coordinator repos, and git worktrees (`/.t3/worktrees/*`) exit immediately without starting Python.
 
 ## Included Guards
-| Script | Lifecycle Event | What It Enforces |
-| :--- | :--- | :--- |
-| `fast-wrapper.sh stay-clean.py` | `PreToolUse` | Blocks direct product edits, hand-editing auto-rendered `board.md` when `coord.db` is active, >25 KB direct source reads, inline builds/tests/SSH CI-debug loops; enforces plain-English Tasks UI & `Merged != Done` before execution; validates `delegate_task` briefs & clean root base; checks active tasks/locks on settle. |
-| `fast-wrapper.sh task-sync.py` | `Stop` | Scoped strictly to verified Coordinator sessions (never nags child/batch workers). Verifies native Tasks UI synced after `coord.py` / `board.md` mutations, sweeps unblocked queued tasks in SQLite, and fires idle+busy Context-Health nudges without duplicate replies. |
-| `fast-wrapper.sh drift-guard.py` | `SessionStart` | Injects live `.t3-project/coord.db` (or `board.md`) snapshot + 7 Coordinator invariants on startup/resume. |
-| `fast-wrapper.sh cadence-refresh.py` | `UserPromptSubmit` / `PreInvocation` | Injects a concise 20-turn alignment refresh (North Star + Reporting Style + invariants) to prevent long-horizon drift. |
+| Script | Event Name (`MIXTAPE_HOOK_EVENT` / arg) | Lifecycle Event | What It Enforces |
+| :--- | :--- | :--- | :--- |
+| `stay-clean.py` | `pre-tool-use` / `PreToolUse` | `PreToolUse` | Blocks direct product edits, hand-editing auto-rendered `board.md` when `coord.db` is active, >25 KB direct source reads, inline builds/tests/SSH CI-debug loops; enforces plain-English Tasks UI & `Merged != Done` before execution; validates `delegate_task` briefs & clean root base; checks active tasks/locks on settle. |
+| `task-sync.py` | `stop` / `Stop` | `Stop` | Scoped strictly to verified Coordinator sessions (never nags child/batch workers). Verifies native Tasks UI synced after `coord.py` / `board.md` mutations, sweeps unblocked queued tasks in SQLite, and fires idle+busy Context-Health nudges without duplicate replies. |
+| `drift-guard.py` | `session-start` / `SessionStart` | `SessionStart` | Injects live `.t3-project/coord.db` (or `board.md`) snapshot — including merged release trains and friction signal counts — plus Coordinator invariants on startup/resume. |
+| `cadence-refresh.py` | `user-prompt` / `UserPromptSubmit` / `PreInvocation` | `UserPromptSubmit` / `PreInvocation` | Injects a concise 20-turn alignment refresh (North Star, Reporting Style, Quiet-Work handoffs, Release-Train rollup, and 2h Meta / Looper reminders). Inner Antigravity `PreInvocation` calls (`invocationNum != 0`) fast-exit in pure POSIX `sh`. |
+
+## Invocation Modes (`fast-wrapper.sh`)
+`fast-wrapper.sh` supports two portable invocation styles (no external hook manager required):
+1. **Standalone per-script mode (backwards-compatible)**: `fast-wrapper.sh stay-clean.py`
+2. **Single-entrypoint event dispatch (`${MIXTAPE_HOOK_EVENT:-$1}`)**: pass the event name as `$1` (e.g. `fast-wrapper.sh pre-tool-use`) or set `MIXTAPE_HOOK_EVENT=<event>` (`session-start`, `user-prompt`, `pre-tool-use`, `stop`) and call `fast-wrapper.sh` with no arguments — handy for unified hook managers that route multiple lifecycle events through one wrapper script.
 
 Replace `<SKILL_DIR>` below with the absolute path to your installed `project-coordinator` folder (e.g., `~/.claude/skills/project-coordinator`, `~/.codex/skills/project-coordinator`, or `~/.gemini/config/skills/project-coordinator`).
 

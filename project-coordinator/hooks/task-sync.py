@@ -177,7 +177,7 @@ def inspect_transcript(transcript_path: str) -> dict:
             blob = (json.dumps(cargs) if not isinstance(cargs, str) else cargs).replace("\\", "/")
             if (cname in ("Read", "read_file") and "project-coordinator/SKILL.md" in blob) or (cname in EDIT_TOOLS and ".t3-project/board.md" in blob):
                 is_active = True
-            if cname in SHELL_TOOLS and "coord.py" in blob and any(k in blob for k in (" init", " add ", " status", " announce")):
+            if cname in SHELL_TOOLS and "coord.py" in blob and any(k in blob for k in (" init", " add ", " status", " announce", " inbox", " digest")):
                 is_active = True
 
     res["active_session"] = is_active

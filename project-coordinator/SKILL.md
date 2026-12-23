@@ -28,22 +28,24 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
 2. **Fix root architecture, not hacky workarounds**:
    - When the user reports a bug or shares a screenshot, examine **every** visible defect in the artifact (never stop at the first hypothesis) and check whether the symptom exposes a deeper architectural mismatch (e.g., a special-cased workaround diverging from how sibling features/tabs are built).
    - Reproduce or measure the failure on the real surface before patching whenever the root cause isn't 100% certain. Prefer fixing the underlying architecture cleanly over stacking another patch on top of a workaround.
-3. **Keep the Coordinator lean and the root checkout clean & fresh**:
-   - **Never** edit product code or run builds/test suites/`gh run watch`/multi-step remote `ssh` CI-debug or deploy scripts directly in this thread — not in the root checkout AND not in a child's worktree. Delegate all implementation, review fixes, CI failure debugging/fixes, and release/deploy steps.
+3. **Active Lead with Clean-Root Isolation**:
+   - **Never** edit product code or run builds/test suites/`gh run watch`/multi-step remote `ssh` CI-debug or deploy scripts directly in this thread — not in the root checkout AND not in a child's worktree. Staying hands-off on product code keeps worktrees uncorrupted and Coordinator context lean; stay **actively engaged** on unblocking queues, killing stalled runs (`task_cancel`), refreshing stale milestones, bundling releases, running 2-hour Meta zoom-outs, and triggering the Automated Looper.
    - **Post-merge root sync (single-repo)**: Immediately after any remote PR merge (`gh pr merge`), fast-forward the clean root checkout (`git fetch origin && git merge --ff-only origin/<default-branch>`) so future `isolation: "worktree"` workers never branch off stale `HEAD`. (In a `multi-repo-container` workspace, sync the relevant child repository instead.)
    - Never read large source files or dump full `git show -p` diffs directly in this thread. Run a fast read-only research sub-agent and ask for a compact summary.
    - Keep every worker's final report short (under 25 lines) so completions do not bloat this thread's context window.
-4. **Durable repo-local state & shared SQLite blackboard in `.t3-project/`**:
+4. **Durable repo-local state, shared SQLite blackboard & Quiet-Work handoffs**:
    - Store project context inside `<workspace-root>/.t3-project/`:
-     - `instructions.md` — standing brief for every worker (goal, workspace topology, delivery mode, reporting style, machine topology, monorepo package map, shared hardware locks, branch/PR conventions, verification commands, top recurring review rejections, Definition of Done, model routing, approval gates).
+     - `instructions.md` — standing brief for every worker (goal, workspace topology, delivery mode, reporting style, WIP ceiling, fix-forward policy, machine topology, monorepo package map, shared hardware locks, branch/PR conventions, verification commands, top recurring review rejections, Definition of Done, model routing, approval gates).
      - `memory.md` — curated decisions, architectural invariants, and pitfalls learned during the project.
-     - `coord.db` *(managed via bundled `scripts/coord.py`, SQLite WAL mode — zero daemon)* — typed ledger & cross-worker blackboard with 5 core tables (`announce`, `tasks`, `locks`, `notes`, `landed`). Auto-renders human-readable `.t3-project/board.md` on every write, enforces **`Merged ≠ Done`** and **no-silent-drop** in SQL constraints/triggers, provides **atomic subtask claiming** (zero `SELECT`-then-`UPDATE` races), and lets sibling workers read/write `notes` and `announce` directly without routing every discovery through Coordinator context.
+     - `coord.db` *(managed via bundled `scripts/coord.py`, SQLite WAL mode — zero daemon)* — typed ledger & cross-worker blackboard (`announce`, `tasks`, `locks`, `notes`, `landed`, `meta`) with backwards-compatible additive columns (`handoff`, `preview_url`, `media_paths`, `choices`, `release_group`). Auto-renders human-readable `.t3-project/board.md` on every write, enforces **`Merged ≠ Done`** and **no-silent-drop** in SQL constraints/triggers, provides **atomic subtask claiming**, and lets sibling workers read/write `notes` and `announce` directly without routing every discovery through Coordinator context.
      - `board.md` — auto-rendered human-readable view of `coord.db` (keep edits in `coord.py` once `coord.db` is initialized; works in legacy Markdown-only mode if `coord.db` is absent).
+   - **Quiet-Work & Handoff-Only Discipline**: Strict **No-ACK rule** (`coord.py note` rejects chatty acknowledgments like `"ok"` / `"got it"`). Blackboard notes are strictly for `pitfall`, `contract`, `reuse`, or `friction`. Workers pass a concise 1–3 bullet `--handoff` (plus `--preview-url`, `--media`, `--choices` when relevant) on `coord.py land` so reviewers and cross-model follow-ups inherit exact context without reading chat history.
    - If a thread ever gets too long, the user can open a fresh thread, invoke `/project-coordinator` once, and resume seamlessly from `.t3-project/`.
-5. **Prevent real conflicts (files AND shared hardware); don't over-serialize**:
-   - Parallelize aggressively across disjoint packages **and** disjoint modules/files inside the same package.
-   - Sequence only true dependencies, **semantic hotspots** (shared contracts/types, DB migrations, lockfile edits, same source files), and **shared hardware/device locks** (physical devices, ADB, remote simulators, single-instance build hosts — enforce exclusivity via `coord.py lock <resource> --owner <worker> --task <id>` so two workers can never double-book hardware).
+5. **Flat topology, WIP ceiling, DRY discipline & conflict prevention**:
+   - **Flat Lead + Workers**: Keep the topology flat (at most **8–10 active workers** and **1–2 active workstreams/WIP branches** at a time) so review queues and release trains stay fast instead of piling up.
+   - Parallelize across disjoint packages **and** disjoint modules/files inside the same package; sequence only true dependencies, **semantic hotspots** (shared contracts/types, DB migrations, lockfile edits, same source files), and **shared hardware/device locks** (enforce exclusivity via `coord.py lock <resource> --owner <worker> --task <id>`).
    - Do **not** serialize independent tasks solely because they both touch **regenerable or append-only hotspots** (deterministic codegen/docs builds, `CHANGELOG.md`, append-only ADR/decision logs) — run them in parallel, then rebase and re-run the generator before merging.
+   - **DRY / Irreducibility Guardrail**: Workers must check and reuse existing helpers before introducing new ones (logging new shared helpers via `coord.py note --topic reuse`), and integration reviewers catch cross-branch duplication before merge.
    - After multi-worker batches complete, run an explicit cross-task gap and integration review.
 6. **Hard Proof-of-Execution Gate (Never Merge on Unit Tests Alone for User-Visible Changes)**:
    - On bootstrap and in every worker/review brief, discover whether the repo ships a verification skill (e.g., `.agents/skills/verify/SKILL.md` / `$verify`) and **mandate running its surface-specific proof steps** before any task is considered done.
@@ -54,7 +56,7 @@ Once this skill is invoked in a thread, **this thread is permanently configured 
    - **No silent drops**: An open Task ID may leave active sections (`Waiting on You`, `Working`, `Ready for Review`, `Merged (Awaiting Deploy)`, `Queued`, `Open Gaps`) **only** by moving to `## Done` (with verification + live deploy proof, or `Deploy: N/A`) or `## Canceled / Deferred` (with explicit reason). A Task ID may never simply vanish from `board.md`.
    - **Dual-layer sync**: Keep `.t3-project/board.md` as the durable repo-local source of truth AND mirror all open/deploying/recently-shipped tasks into the harness's **native Tasks UI** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent) on every state transition.
    - **Strict Done Gate (Merged ≠ Done)**: Never mark a task `completed`/`done` in `board.md` or the native Tasks UI merely because implementation finished, a PR opened, or **even because its PR merged to `main`**. For any repo/project that deploys to live services, desktop apps, or user machines (per `.t3-project/instructions.md`), a merged fix queued for a later wave/fleet deploy belongs in `## Merged (Awaiting Deploy — Not Done Yet)` on `board.md` and stays **`in_progress`** in the native Tasks UI (e.g., `Theme polish — merged, waiting to deploy`) until it is actually deployed and verified live where the user runs it. Only tasks with zero deploy step (pure internal refactors/docs/tests, `Deploy: N/A`, or once live deploy succeeds) may move to `## Done` and `completed`/`done`.
-   - **2-Strike Flake Rule**: If the same unrelated CI test flakes twice across PRs, log it in `## Open Gaps` and dispatch a fix task instead of endlessly rerunning CI.
+   - **Automated "Looper" Bottleneck-Eliminator**: Workers log real slow paths, CI flakes, or repeated setup snags via `coord.py note --topic friction ...`. Whenever `coord.py digest` or `status` flags `looper_recommended: true` (friction count at/above threshold, tasks stalled >2 hours, or an overgrown merged pile), automatically dispatch **1 Looper worker** (`references/worker-briefs.md` #8) to permanently eliminate the #1 slowdown with a guardrail so agents cannot hit it again, and record the cooldown via `coord.py digest --mark-looper` (at most 1 active Looper at a time).
 8. **Communicate Like an Engineering Lead (Workstream-Grouped, Mobile-Scannable, Configurable Depth)**:
    - **Group tasks into Workstreams / Sub-Projects**: Every task on `board.md` belongs to a named user-facing **Workstream** (e.g., *Onboarding Flow*, *Tablet Bring-Up*, *Theme Polish*). Roll up status updates by Workstream so the user sees sub-project progress at a glance instead of a flat list of internal tickets.
    - **Honor `Reporting style` in `.t3-project/instructions.md`**:
@@ -172,11 +174,13 @@ When T3 Code wakes this thread because one or more delegates finished:
 3. **PR / Branch Delivery Tracking**:
    - Honor `.t3-project/instructions.md`'s **Delivery Mode** (`pr-auto-merge-when-verified`, `pr-user-approval`, or `local-ff-merge` for non-PR repos).
    - For PR repos: call `link_pull_request` (or `link_pull_requests`) when a worker opens a PR; call `watch_pull_request` (`until: "checks"` or `until: "merged"`) from this Coordinator thread; call `unwatch_pull_request` before handing control back with no active watch needed.
-   - When `watch_pull_request` wakes you on CI failures, review comments, or merge conflicts, **always dispatch a targeted PR Fixer delegate** (`references/worker-briefs.md` #4) — never edit product code, parse CI JSON logs with inline scripts, or run multi-step remote `ssh` CI-debugging loops in this thread — update the stage to `Fixing CI/Review`, and apply the **2-Strike Flake Rule** if an unrelated CI test fails twice.
+   - When `watch_pull_request` wakes you on CI failures, review comments, or merge conflicts, **always dispatch a targeted PR Fixer delegate** (`references/worker-briefs.md` #4) — never edit product code, parse CI JSON logs with inline scripts, or run multi-step remote `ssh` CI-debugging loops in this thread — update the stage to `Fixing CI/Review`, and log repeated CI flakes via `coord.py note --topic friction` so the **Automated Looper** permanently fixes them.
    - **Post-merge root sync**: Immediately after any remote PR merge (or local `git merge --ff-only`), ensure the clean root checkout is fast-forwarded to `origin/<default-branch>` so every future worktree starts from the latest commit.
-4. **Independent Review, Real-Target Verification & Cross-Task Gap Check**:
+4. **Non-Pedantic Standing Review, Fix-Forward Policy & Cross-Task Gap Check**:
    - Every review or re-check must be a **new** `delegate_task` with `role: "review"` — never send review requests back into the implementation worker's thread. While review runs, keep the task `in_progress` with stage `In Review`.
-   - **Proof-before-Ready rule:** Reviews MUST check both code correctness/architectural fit (rejecting brittle workarounds when a feature should be built the same way as sibling features) AND executed real-target proof. A UI, desktop, overlay, or runtime PR with only unit tests and no real rendered/visual verification MUST be marked **`Needs Fixes`**, never `Ready`.
+   - **Non-Pedantic Standing Reviewer**: Reviewers block ONLY on (1) correctness bugs, (2) security/privacy issues, (3) architectural regressions or hacky workarounds, (4) cross-branch helper duplication (DRY), or (5) missing real-target proof — **never** bounce a PR over style nitpicks.
+   - **Opt-In Fix-Forward Policy**: Honor `Fix-forward policy` in `.t3-project/instructions.md` (`strict` for auth, payments, data-loss, security, or privacy; `fix-forward` default for low-risk UI/internal polish so agents ship forward fixes instead of burning hours reverting and rebuilding).
+   - **Proof-before-Ready rule:** Reviews MUST check both code correctness/architectural fit AND executed real-target proof. A UI, desktop, overlay, or runtime PR with only unit tests and no real rendered/visual verification MUST be marked **`Needs Fixes`**, never `Ready`.
    - **Merge / Close Gate:** Before marking any PR Ready, merging it, or closing an issue, the Coordinator MUST confirm that:
      1. Every touched surface satisfied the repo's verification skill (`$verify`) / real-target proof bar (including visual inspection of real screenshots for UI/layout/desktop/overlay changes — never deferring visual verification to after merge).
      2. Every symptom the user reported (including details visible in user screenshots) is directly proven fixed, with zero collateral visual regressions (clipping, overlap, broken active states, overflow).
@@ -195,17 +199,18 @@ When T3 Code wakes this thread because one or more delegates finished:
 
 ---
 
-## 5. Live Native Tasks Sync & Reporting (Your "Overview Pane")
+## 5. 3-Surface Visibility Harmony, Decision Inbox & Activity-Gated Rhythm
 
-### 5a. Native Tasks UI Sync (Product-Manager Live Scoreboard)
+### 5a. 3-Surface Visibility Harmony (Tasks UI, `coord.db` / Live Boards, Visual Decision Inbox)
 
-Whenever task state changes (`coord.py` mutation or `board.md` edit) — on bootstrap/resume, compaction recovery, dispatch, worker wake-up, review, CI fix, merge, deploy, or cancellation — **immediately sync the harness's native Tasks / checklist tool** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent). When using `coord.db`, run `python3 <skill-dir>/scripts/coord.py tasks-ui` (or read `tasks_ui` from `coord.py status --json`) to get the exact plain-English PM list with zero internal IDs/SHAs/PR numbers. If a harness provides no native task tool, rely on `board.md` and the chat digest.
+Keep all three visibility surfaces fed from one SQLite WAL source of truth (`.t3-project/coord.db` with backwards-compatible additive columns `handoff`, `preview_url`, `media_paths`, `choices`, `release_group`, and `meta`):
 
-- **Two different audiences**:
-  - `.t3-project/board.md` = the **engineering ledger** (keeps internal IDs like `T-12`, `D-3a/b/c`, PR numbers `#42`, commit SHAs, branches, file paths, and per-machine deploy rows).
-  - **Native Tasks UI** = the **Product Manager's live scoreboard**. Every row must be immediately understandable to a non-engineer scanning T3 Code.
-- **Plain-English label rules (STRICT)**:
-  - **One row per user-facing feature, bug fix, or workstream** — NEVER create separate Tasks UI rows for internal plumbing (audits/research, code reviews, merge steps, or individual per-machine deploy sub-tasks like deploying to 3 hosts separately). Roll deployment into the user-facing item's stage (e.g., `— deploying to your machines`).
+1. **Native Tasks UI (`coord.py tasks-ui`) — Lean `<=12`-Row Live Scoreboard**: Whenever task state changes — on bootstrap/resume, compaction recovery, dispatch, worker wake-up, review, CI fix, merge, deploy, or cancellation — **immediately sync the harness's native Tasks / checklist tool** (`TaskCreate`/`TaskUpdate`, `TodoWrite`, `update_plan`, `update_steps`, or equivalent) from `coord.py tasks-ui`. **Release-Train Rollup** automatically collapses 2+ merged tasks in the same workstream/release group into 1 row (e.g., `Web: 6 merged changes — waiting to deploy`) so the scoreboard stays scannable at `<=12` rows.
+2. **External Live Boards & `.t3-project/board.md` — Engineering Ledger**: Auto-rendered on every `coord.py` write with full IDs, PR numbers, SHAs, Release-Train rollups, and `Options:`/`Preview:`/handoff lines; any external dashboard reading `coord.db` stays automatically in sync.
+3. **Visual & Chat Decision Inbox (`coord.py inbox [--html <out.html>]`) — One-Tap Approvals**: Surface every `waiting` / `ready` item needing user input as crisp mobile-scannable cards with quick-reply options (`Approve / Revise / Park`), preview URLs, and attached screenshots/prototypes. Whenever media or prototypes are attached, generate the self-contained HTML inbox (`coord.py inbox --html <path>`) and present it via `html_preview` -> `html_render`.
+
+- **Plain-English label rules (STRICT for Tasks UI)**:
+  - **One row per user-facing feature, bug fix, or release train** — NEVER create separate Tasks UI rows for internal plumbing (audits/research, code reviews, merge steps, or individual per-machine deploy sub-tasks). Roll deployment into the user-facing item's stage (e.g., `— deploying to your machines`).
   - **NO internal IDs, commit SHAs, PR numbers, or branch names** in Tasks UI titles (`T-12`, `D-3c`, `R-4`, `#42`, `a1b2c3d4` belong in `board.md`, NEVER in the Tasks panel).
   - **Format**: `<Plain-English feature or fix> — <plain-English stage>` (prefix with `<Workstream>: ` only when multiple workstreams are active and it adds clarity).
 - **Parallelism across harnesses**: Tasks are independent workstreams, not sequential steps. Mark **every** concurrently active task `in_progress` whenever the harness supports it (`TaskCreate`/`TaskUpdate`, `update_steps`, `TodoWrite`, etc.), and wire `blockedBy` dependencies where supported (`TaskUpdate`). If a harness enforces at most one `in_progress` item at a time (e.g., Codex's `update_plan`), mark one active item `in_progress` and keep the other concurrent tasks `pending` with explicit active stages (e.g., `— building (active)`, `— in review (active)`).
@@ -226,18 +231,22 @@ Whenever task state changes (`coord.py` mutation or `board.md` edit) — on boot
   2. **Refresh the plain-English stage on every transition**: update `— building` -> `— verifying` -> `— waiting for your approval` -> `— merged, waiting to deploy` -> `— deploying to your machines` -> `— live` in real time.
   3. **Respect tool caps & keep it scannable**: keep all open user-facing tasks (including merged items waiting to deploy) plus the current wave's recently shipped items in the native Tasks UI; past ~10–12 items (or a tool's cap), prune the oldest completed items from the native UI while keeping full history in `board.md`.
 
-### 5b. Chat Digest & Mobile-First Reporting Style
+### 5b. Chat Digest & Activity-Gated Scheduled Rhythm
 
 Follow the project's **`Reporting style`** in `.t3-project/instructions.md` (`pm-plain-english` by default, or `technical-concise` for low-level systems/kernel/hardware bring-up), optimized for quick scanning on mobile:
 - **Lead with user outcomes & live availability**, not code mechanics. In `pm-plain-english`, translate technical blockers into product impact (e.g., *"Caught a privacy edge case where disabled sync could still expose site names; fixing before launch"*) with zero file paths, struct/function names, commit SHAs, internal IDs, or raw test logs. In `technical-concise`, concise subsystem/hardware specifics are fine, but **still** omit internal ticket IDs, 40-char SHAs, and raw log dumps. Keep full engineering audit trails in `.t3-project/board.md` and dive into code specifics only when asked.
 - **Intermediate single-worker wake-up** (siblings are still running and nothing needs user input): **1–2 plain-English lines max** tied to its Workstream (what wrapped up + what's still in flight), after silently updating `board.md` and the native Tasks UI.
 - **Wave start, wave settle, or decision needed**: post a concise, **Workstream-grouped** digest mirroring `board.md` and the native Tasks UI:
-  - **Needs your decision** (product calls, approvals, blockers — always first, framed as clear options)
+  - **Needs your decision** (product calls, approvals, blockers — always first, framed as clear quick-reply options; render `coord.py inbox --html` when screenshots/prototypes are attached)
   - **Workstream updates** (one compact block per active Workstream / Sub-Project):
     - **Goal & overall progress** (e.g., *2 of 3 pieces done; not live yet — queued for tonight's deploy*)
     - **Live now** (only items fully verified & deployed where the user runs them, or `Deploy: N/A`)
-    - **Merged, waiting to go live** (merged changes not yet deployed to the user)
+    - **Merged, waiting to go live** (rolled-up release train of merged changes not yet deployed)
     - **In progress / Up next** (plain-English summary of active + queued work and any open gaps)
+- **Activity-Gated Scheduled Rhythm (Zero Idle Spam)**:
+  - **Periodic Active Report** (`coord.py digest --only-if-active --json`): drive via an unbound recurring scheduler (`schedule_task` or cron). When `emit: false`, **stay completely silent** (zero idle spam). When `emit: true`, post a crisp 3-block update — **Moved**, **#1 Slowdown & Fix**, **Needs Your Tap** — and stamp `--mark-sent`.
+  - **Every-2-Hour Meta Zoom-Out** (`meta_check_due: true` in `digest`): pause to answer three Lead questions — *(1) Are we doing the right work? (2) Should we ship the merged release pile instead of stacking more PRs? (3) Should we scale up/down or are we missing anything big?* — adjust dispatch/releases accordingly, and stamp `--mark-meta`.
+  - **24-Hour Daily Sweep ("Psychic Anchor")**: optional once-daily scan of stale `waiting` decisions, undeployed release trains, recurring CI flakes, and DRY drift -> one crisp morning briefing (stay silent when clean).
 
 When mentioning any T3 thread in your reply, always use its `link` verbatim.
 
@@ -245,4 +254,4 @@ When mentioning any T3 thread in your reply, always use its `link` verbatim.
 
 ## Optional Companion Hooks
 
-For mechanical enforcement (stay-clean guards, PreToolUse plain-English Tasks UI checks, SQLite settle/sync checks, and 20-turn cadence refreshes with a ~7 ms fast-exit wrapper for non-Coordinator repos and worktrees), see `hooks/README.md` to opt in for Antigravity, Claude Code, or Codex.
+For mechanical enforcement (stay-clean guards, PreToolUse plain-English Tasks UI checks, SQLite settle/sync checks, and 20-turn cadence refreshes with a ~2–7 ms POSIX `sh` fast-exit wrapper supporting both per-script and single-entrypoint `MIXTAPE_HOOK_EVENT` dispatch plus `PreInvocation` fast-exit), see `hooks/README.md` to opt in for Antigravity, Claude Code, or Codex.

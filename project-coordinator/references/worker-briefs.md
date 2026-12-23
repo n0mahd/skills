@@ -15,11 +15,15 @@ Copy and adapt the appropriate template when calling `delegate_task`. Replace `<
 ## Project Memory & Shared Blackboard
 <Paste curated `.t3-project/memory.md` (~1–3 KB of active invariants/pitfalls) verbatim — identical across every worker.>
 - Full project notes (read-only, do not hand-edit): `<abs-workspace-root>/.t3-project/`
-- **Shared SQLite blackboard (`coord.py`)** *(auto-discovers `coord.db` from git worktrees; pass `--root <abs-workspace-root>` in multi-repo containers)*:
-  - At start & before opening PR: `python3 <skill-dir>/scripts/coord.py context` (check Coordinator announcements, sibling notes, and active locks).
-  - Share mid-flight pitfalls/contract seams with siblings: `python3 <skill-dir>/scripts/coord.py note --author <worker-id> --task <task-id> --topic pitfall --message "..."`.
+- **Shared SQLite blackboard (`coord.py`) & Quiet-Work discipline** *(auto-discovers `coord.db` from git worktrees; pass `--root <abs-workspace-root>` in multi-repo containers)*:
+  - At start & before opening PR: `python3 <skill-dir>/scripts/coord.py context` (check announcements, active handoffs, sibling notes, and locks).
+  - **No-ACK rule**: NEVER post chatty acknowledgments (`"ok"`, `"got it"`) to `coord.py note`. Use `coord.py note` strictly for actionable `pitfall`, `contract`, `reuse`, or `friction` entries:
+    - Reusable helper introduced (DRY): `coord.py note --author <worker-id> --task <task-id> --topic reuse --message "..."`
+    - Slow path / CI flake / recurring setup friction (feeds Automated Looper): `coord.py note --author <worker-id> --task <task-id> --topic friction --message "..."`
+    - Mid-flight pitfall or contract seam: `coord.py note --author <worker-id> --task <task-id> --topic pitfall --message "..."`
+  - **DRY check**: Search for and reuse existing helpers before creating new ones.
   - If acquiring a shared hardware/host lock: `python3 <skill-dir>/scripts/coord.py lock <resource> --owner <worker-id> --task <task-id>` (released automatically on `land` or via `unlock`).
-  - On completion, log verified result: `python3 <skill-dir>/scripts/coord.py land <task-id> --author <worker-id> --branch <branch> --pr <url> --sha <sha> --verification "..." --proof "..." --status ready`.
+  - On completion, log a concise 1–3 bullet `--handoff` (plus `--preview-url`, `--media`, `--choices` when user review/visuals apply): `python3 <skill-dir>/scripts/coord.py land <task-id> --author <worker-id> --branch <branch> --pr <url> --sha <sha> --verification "..." --proof "..." --handoff "<1-3 bullets for reviewer/follow-up>" [--preview-url <url>] [--media <path>] [--choices "Approve|Revise|Park"] --status ready`.
 
 ## Verification & Real-Target Proof
 Run and verify before reporting done:
@@ -88,14 +92,15 @@ Run after a batch of parallel workers finishes (or on any high-risk PR) as a fre
 ## Project Memory
 <Paste curated `.t3-project/memory.md` verbatim.>
 
-## Review Checklist & Constraints (Read-Only)
+## Review Checklist & Constraints (Read-Only — Non-Pedantic Standing Reviewer)
 - Read-only review: do NOT edit files or push commits. Report only concrete, verified findings with exact file/line or branch references.
-1. **Correctness & regressions**: logic bugs, edge cases, missing error handling, weak tests.
-2. **Architectural fit (no hacky workarounds)**: Is the feature/fix built the same clean way as sibling features, or is it stacking a brittle workaround on top of an architectural mismatch?
+- **Do NOT be pedantic**: Block a PR ONLY on correctness bugs, security/privacy issues, architectural regressions/workarounds, cross-branch helper duplication (DRY), or missing real-target proof. **Never** bounce a PR over style nitpicks, naming taste, or minor formatting preferences.
+1. **Correctness, security & regressions**: logic bugs, security/privacy leaks, edge cases, missing error handling, weak tests.
+2. **Architectural fit & DRY (no hacky workarounds or duplication)**: Is the feature/fix built the same clean way as sibling features, and does it reuse existing helpers rather than duplicating logic across branches?
 3. **Real-target & visual proof (BLOCKING for user-visible changes)**: Did the worker run the repo's verification skill (`$verify` if present) and actually verify the real target (screenshots visually inspected, live app/browser run, or E2E)? If a UI, layout, desktop/mobile app, overlay, or runtime PR only ran unit tests/mocks with no real executed proof, return **`Needs Fixes`** — NEVER `Ready`.
 4. **Cross-workstream seams, gaps & deploy readiness**: mismatched API/UI types, missing glue code, unhandled migrations, missing env/config or post-merge deploy/smoke-check wiring, requirements dropped between tasks.
 5. **Merge conflict risk**: shared files modified by multiple branches.
-6. **Rule compliance**: adherence to repo conventions and project instructions.
+6. **Rule compliance**: adherence to hard repo invariants and project instructions.
 
 ## Required Output
 - **Blocking issues / bugs** (must fix before merge — including missing real-target/visual proof)
@@ -125,6 +130,8 @@ Use when `watch_pull_request` wakes the Coordinator on CI failures, review feedb
 
 ## PR Fixer Instructions & Required Final Report (under 20 lines)
 - Check out `<branch>` in your worktree (`git fetch origin <branch> && git checkout -B <branch> origin/<branch>`).
+- Honor the repo's **Fix-forward policy** in `instructions.md` (`strict` for auth/payments/data-loss/security/privacy; `fix-forward` for low-risk UI/internal polish instead of unnecessary reverts).
+- If an unrelated CI check flakes or slows down the build, log it via `coord.py note --author <worker-id> --task <task-id> --topic friction --message "..."` so the Automated Looper can eliminate it permanently.
 - Address every item cleanly, run verification commands, commit, and push to `<branch>`.
 - Do NOT force-push unless explicitly approved. Do NOT call `watch_pull_request`.
 - Return: fixed items, verification results, new head SHA, and any review comments needing a product decision.
@@ -205,9 +212,9 @@ Repeat until `coord.py claim` returns `{"claimed": null}`:
 2. **Claim atomically**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> --json claim --owner <worker-id> --pool <wave-slug>` (if `claimed` is `null`, stop and report summary).
 3. **Sync base & branch**: `git fetch origin && git checkout -B <branch-prefix>/<task-id> origin/<default-branch>` (respecting any `announce` base-branch shift).
 4. **Implement & verify**: Stay strictly within the claimed task's `owned_paths`, run all required verification + real-target proof, commit, push, and open a PR (do NOT call `watch_pull_request`).
-5. **Share discoveries**: If you hit a reusable pitfall or contract quirk, post `coord.py note --author <worker-id> --task <task-id> --topic pitfall --message "..."`.
-6. **Land**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> land <task-id> --author <worker-id> --branch <branch> --pr <pr-url> --sha <sha> --verification "<summary>" --proof "<proof>" --status ready`.
-   - If blocked on a product decision or off-limits conflict, run `coord.py update <task-id> --status waiting --stage "needs decision" --details "<why>"`, post a `note`, and move on to the next claimable subtask.
+5. **Quiet-Work notes (no ACKs)**: Only post `coord.py note` for real `pitfall`, `contract`, `reuse` (new shared helper), or `friction` (slow path/CI flake) signals — never chatty ACK messages.
+6. **Land with handoff**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> land <task-id> --author <worker-id> --branch <branch> --pr <pr-url> --sha <sha> --verification "<summary>" --proof "<proof>" --handoff "<1-3 concise bullets>" --status ready`.
+   - If blocked on a product decision or off-limits conflict, run `coord.py update <task-id> --status waiting --stage "needs decision" --details "<why>" --choices "Approve|Revise|Park"`, post a `note`, and move on to the next claimable subtask.
 - **Required Final Report (under 25 lines)**: list every `<task-id>` landed (branch, PR URL, verification summary), any `<task-id>` moved to `waiting`, and key notes posted to the blackboard.
 
 ---
@@ -215,4 +222,41 @@ Repeat until `coord.py claim` returns `{"claimed": null}`:
 ## Batch Worker Assignment (Task-Specific)
 - **Worker ID**: `<worker-id>`
 - **Pool / Workspace Root**: `<wave-slug>` / `<abs-workspace-root>`
+```
+
+---
+
+## 8. L1 Automated "Looper" Bottleneck-Eliminator (`role: "implementation"`, `isolation: "worktree"` or `"shared"` in multi-repo, `mode: "async"`)
+
+Dispatched automatically (max 1 active at a time, gated by `coord.py digest --mark-looper` cooldown) when `looper_recommended: true` (accumulated `friction` notes, stalled runs >2h, or recurring CI/test slowdowns). Uses the same verbatim static prefix so it hits the warmed KV cache.
+
+```markdown
+## Standing Project Rules
+<Paste `.t3-project/instructions.md` verbatim — identical across every worker in this repo.>
+
+## Project Memory & Shared Blackboard
+<Paste curated `.t3-project/memory.md` verbatim.>
+- Shared blackboard (`coord.py`): run `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> context` and `status --json` first to inspect recent `friction` notes, stalled tasks, and release-train pressure.
+
+## Looper Mission (Permanent Bottleneck Elimination)
+You are the **Automated Looper** — your job is to permanently eliminate the #1 slowdown or repeated failure hurting agent velocity, NOT just patch one symptom.
+1. **Pick the #1 bottleneck**: Inspect recent `friction` notes, flaky tests, slow verification commands, or stalled workflows and pick the single highest-leverage bottleneck.
+2. **Eliminate + add a guardrail**: Implement a clean, permanent fix AND a guardrail (fast-exit check, deterministic fixture, cache key, lint/test check, or script wrapper) so future workers cannot fall back into the slow path.
+3. **Measure before/after**: Verify the fix and capture concrete before/after timing, flake-rate, or step-count improvement.
+4. **Land cleanly**: Commit cleanly, open a PR (per `instructions.md`), do NOT call `watch_pull_request`, and log `coord.py land <task-id> --author looper --branch <branch> --pr <url> --sha <sha> --verification "<summary>" --proof "<before -> after measurement>" --handoff "<1-3 bullets>" --status ready`.
+
+## Required Final Report (under 20 lines)
+Return:
+1. **Status**: Done | Blocked
+2. **#1 Bottleneck Eliminated**: 1-line summary + root cause
+3. **Guardrail Added**: how future agents are prevented from hitting it again
+4. **Before / After Proof**: concrete timing, flake, or step-count measurement
+5. **Branch & PR**: `<branch>` / `<PR URL>`
+
+---
+
+## Looper Trigger Context (Task-Specific)
+- **Task ID / Worker ID**: `<T-N>` / `looper`
+- **Trigger Signals**: <Paste `friction_signals` from `coord.py digest --json`.>
+- **Off-limits (active sibling workers)**: <List active owned paths to avoid collisions.>
 ```
