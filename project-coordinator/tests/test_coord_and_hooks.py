@@ -296,11 +296,18 @@ class CoordV2TestCase(unittest.TestCase):
 
     def test_07_digest_activity_gate_meta_and_looper(self) -> None:
         self.run_coord("init")
-        # Empty repo -> idle
+        # Empty repo -> idle on --only-if-active, but on-demand text prints all 3 clean fallback sections
         idle_res = self.run_coord("digest", "--only-if-active", "--json")
         self.assertEqual(json.loads(idle_res.stdout), {"emit": False, "reason": "idle"})
         idle_txt = self.run_coord("digest", "--only-if-active")
         self.assertIn("IDLE:", idle_txt.stdout)
+        on_demand_idle = self.run_coord("digest")
+        self.assertIn("Moved:", on_demand_idle.stdout)
+        self.assertIn("Nothing moved since the last update.", on_demand_idle.stdout)
+        self.assertIn("#1 Slowdown & Fix:", on_demand_idle.stdout)
+        self.assertIn("None right now.", on_demand_idle.stdout)
+        self.assertIn("Needs your tap:", on_demand_idle.stdout)
+        self.assertIn("Nothing waiting on you.", on_demand_idle.stdout)
 
         # Add active work + 2 friction notes + stuck working task (>2h)
         self.run_coord("add", "--id", "T-1", "--workstream", "Core", "--title", "Active build", "--status", "working", "--stage", "coding")
@@ -630,6 +637,139 @@ class HooksE2ETestCase(unittest.TestCase):
             arg="stop",
         )
         self.assertEqual(json.loads(r_ok.stdout), {})
+
+    def test_15_on_demand_update_digest_trigger_and_guards(self) -> None:
+        # 1) Antigravity PreInvocation (invocationNum == 0) with wrapped boilerplate + <user_request>update digest</user_request> on non-20 turn
+        tr3 = self.write_transcript([
+            {"type": "USER_INPUT", "content": "/project-coordinator start"},
+            {"type": "USER_INPUT", "content": "status check"},
+        ])
+        wrapped_input = (
+            "<USER_REQUEST>\n"
+            "<t3_code_instructions>ignore me</t3_code_instructions>\n"
+            "<user_request>update digest</user_request>\n"
+            "<runtime_info>runtime</runtime_info>\n"
+            "</USER_REQUEST>"
+        )
+        r_ag = self.run_wrapper(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "cwd": self.root,
+                "transcriptPath": tr3,
+                "lastUserInput": wrapped_input,
+            },
+            arg="user-prompt",
+        )
+        self.assertEqual(r_ag.returncode, 0, r_ag.stderr)
+        ag_msg = json.loads(r_ag.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("On-Demand Update Digest", ag_msg)
+        self.assertIn("Moved", ag_msg)
+        self.assertIn("#1 Slowdown & Fix", ag_msg)
+        self.assertIn("Needs Your Tap", ag_msg)
+        self.assertIn("--mark-sent", ag_msg)
+        self.assertNotIn("Periodic Alignment Refresh", ag_msg)
+
+        # 2) Antigravity PreInvocation (invocationNum == 3) with "update digest" still pure-sh fast-exits (no Python)
+        fake_bin = os.path.join(self.root, "fake-bin-digest")
+        os.makedirs(fake_bin, exist_ok=True)
+        fake_py = os.path.join(fake_bin, "python3")
+        with open(fake_py, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho 'PYTHON_SHOULD_NOT_RUN' >&2\nexit 99\n")
+        os.chmod(fake_py, 0o755)
+        env_fail_py = {"PATH": fake_bin + os.pathsep + os.environ.get("PATH", "")}
+        r_fast = self.run_wrapper(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 3,
+                "cwd": self.root,
+                "transcriptPath": tr3,
+                "lastUserInput": "update digest",
+            },
+            arg="user-prompt",
+            env_extra=env_fail_py,
+        )
+        self.assertEqual(r_fast.returncode, 0, r_fast.stderr)
+        self.assertEqual(r_fast.stdout.strip(), "{}")
+        self.assertNotIn("PYTHON_SHOULD_NOT_RUN", r_fast.stderr)
+
+        # 3) Claude Code UserPromptSubmit ("can I get an update digest?") emits hookSpecificOutput.additionalContext
+        r_claude = self.run_wrapper(
+            {
+                "cwd": self.root,
+                "transcript_path": tr3,
+                "prompt": "can I get an update digest?",
+            },
+            arg="user-prompt",
+        )
+        self.assertEqual(r_claude.returncode, 0, r_claude.stderr)
+        claude_out = json.loads(r_claude.stdout)
+        self.assertIn("hookSpecificOutput", claude_out)
+        self.assertIn("On-Demand Update Digest", claude_out["hookSpecificOutput"]["additionalContext"])
+
+        # 4) Boilerplate / citation false-trigger protection: "update digest" ONLY in boilerplate or citations does NOT fire
+        for decoy in (
+            "<t3_code_instructions>Mention update digest here</t3_code_instructions><user_request>ship the fix</user_request>",
+            "<user_request>ship the fix<assistant_citations>quoted digest update</assistant_citations></user_request>",
+        ):
+            r_decoy = self.run_wrapper(
+                {
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                    "cwd": self.root,
+                    "transcriptPath": tr3,
+                    "lastUserInput": decoy,
+                },
+                arg="user-prompt",
+            )
+            self.assertEqual(json.loads(r_decoy.stdout), {}, f"False trigger on decoy: {decoy}")
+
+        # 5) Bare "update digest" on turn-1 session with empty transcript still triggers
+        empty_tr = self.write_transcript([])
+        r_bare = self.run_wrapper(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "cwd": self.root,
+                "transcriptPath": empty_tr,
+                "lastUserInput": "  Digest Update! ",
+            },
+            arg="user-prompt",
+        )
+        self.assertIn("On-Demand Update Digest", json.loads(r_bare.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # 6) Non-digest prompt on turn 3 stays silent
+        r_silent = self.run_wrapper(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "cwd": self.root,
+                "transcriptPath": tr3,
+                "lastUserInput": "ship the navbar tweak",
+            },
+            arg="user-prompt",
+        )
+        self.assertEqual(json.loads(r_silent.stdout), {})
+
+        # 7) Turn 20 + "update digest" combines both notices cleanly in one message
+        entries20 = [{"type": "USER_INPUT", "content": "/project-coordinator go"}] + [
+            {"type": "USER_INPUT", "content": f"msg {i}"} for i in range(18)
+        ]
+        tr20 = self.write_transcript(entries20)
+        r_both = self.run_wrapper(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "cwd": self.root,
+                "transcriptPath": tr20,
+                "lastUserInput": "update digest",
+            },
+            arg="user-prompt",
+        )
+        both_msg = json.loads(r_both.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("On-Demand Update Digest", both_msg)
+        self.assertIn("Turn 20", both_msg)
+        self.assertIn("update digest", both_msg)
 
 
 if __name__ == "__main__":

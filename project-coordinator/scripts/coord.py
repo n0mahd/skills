@@ -1152,34 +1152,51 @@ def build_digest_data(
 
 def render_digest_text(data: dict[str, Any]) -> str:
     lines: list[str] = ["=== Activity Digest ==="]
+
+    lines.append("Moved:")
     if data["moved"]:
-        lines.append("Moved since last update:")
         for ws, items in data["moved"].items():
             lines.append(f"  [{ws}]")
             for it in items:
                 lines.append(f"    - {clean_plain_title(it['title'])} -> {it['status']} ({it['stage']})")
+    else:
+        lines.append("  Nothing moved since the last update.")
     if data["active_working"]:
-        lines.append("Currently active:")
+        lines.append("  Currently active:")
         for w in data["active_working"]:
-            lines.append(f"  - [{w['workstream']}] {clean_plain_title(w['title'])} — {w['stage']} ({w['age_minutes']}m)")
+            lines.append(f"    - [{w['workstream']}] {clean_plain_title(w['title'])} — {w['stage']} ({w['age_minutes']}m)")
     if data["release_trains"]:
-        lines.append("Release trains awaiting deploy:")
+        lines.append("  Release trains awaiting deploy:")
         for tr in data["release_trains"]:
-            lines.append(f"  - {tr['group']}: {tr['count']} merged ({tr['next_gate']})")
+            lines.append(f"    - {tr['group']}: {tr['count']} merged ({tr['next_gate']})")
+
+    lines.append("#1 Slowdown & Fix:")
+    has_slowdown = False
+    if data["looper_recommended"]:
+        has_slowdown = True
+        lines.append(
+            f"  - Automated Looper recommended ({len(data['friction_signals'])} friction signals, "
+            f"{sum(tr['count'] for tr in data['release_trains'])} merged awaiting deploy)"
+        )
+    if data["friction_signals"]:
+        has_slowdown = True
+        for sig in data["friction_signals"][:5]:
+            lines.append(f"  - {sig['message']}")
+    if not has_slowdown:
+        lines.append("  None right now.")
+    if data["meta_check_due"]:
+        lines.append("  2h Meta Check:")
+        for pr in data["meta_prompts"]:
+            lines.append(f"    - {pr}")
+
     nt = data["needs_tap"]
+    lines.append(f"Needs your tap ({nt['count']}):" if nt["count"] else "Needs your tap:")
     if nt["count"]:
-        lines.append(f"Needs your tap ({nt['count']}):")
         for it in nt["items"]:
             opts = f" [Options: {' / '.join(it['choices'])}]" if it["choices"] else ""
             lines.append(f"  - [{it['workstream']}] {it['title']}{opts}")
-    if data["meta_check_due"]:
-        lines.append("2h Meta Check:")
-        for pr in data["meta_prompts"]:
-            lines.append(f"  - {pr}")
-    if data["looper_recommended"]:
-        lines.append(f"Looper recommended ({len(data['friction_signals'])} friction signals, {sum(tr['count'] for tr in data['release_trains'])} merged awaiting deploy):")
-        for sig in data["friction_signals"][:5]:
-            lines.append(f"  - {sig['message']}")
+    else:
+        lines.append("  Nothing waiting on you.")
     return "\n".join(lines)
 
 

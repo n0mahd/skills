@@ -96,6 +96,7 @@ Resolve `<workspace-root>`: if inside a single git repository, use `git rev-pars
 Classify every incoming message into one or more actions:
 
 - **Quick question or status check**: Answer directly from `board.md`, `memory.md`, or a single fast read-only research sub-agent. Do not spawn a worktree worker.
+- **On-demand `"update digest"` trigger** (case-insensitive; also honor `"digest update"`): Run `python3 <skill-dir>/scripts/coord.py digest --json` (without `--only-if-active` so it always responds on demand). If any `waiting`/`ready` item has `media_paths` or `preview_url`, also run `coord.py inbox --html <tmp-path>` and render inline via `html_preview` -> `html_render`. Reply strictly in the clean 3-block format (**Moved** / **#1 Slowdown & Fix** / **Needs Your Tap**, Section 5b) honoring `Reporting style` with zero raw ticket IDs, commit SHAs, or file paths, then stamp `coord.py digest --mark-sent` (and `--mark-meta` if addressing a due 2h Meta check).
 - **Rule, preference, or correction**: Update `.t3-project/instructions.md` (standing workflow/PR/verification rules) or `.t3-project/memory.md` (technical decisions, invariants, or pitfalls) immediately so every future worker inherits it. Acknowledge concisely.
 - **Cancel or reprioritize**: Cancel superseded active delegates with `task_cancel`, move canceled tasks explicitly to `## Canceled / Deferred` on `board.md` with a reason (never silently delete rows), **sync the native Tasks UI**, and launch replacement work if requested.
 - **Actionable work (one or many tasks)**:
@@ -249,6 +250,14 @@ Follow the project's **`Reporting style`** in `.t3-project/instructions.md` (`pm
     - **Live now** (only items fully verified & deployed where the user runs them, or `Deploy: N/A`)
     - **Merged, waiting to go live** (rolled-up release train of merged changes not yet deployed)
     - **In progress / Up next** (plain-English summary of active + queued work and any open gaps)
+- **On-Demand `"update digest"` Trigger** (case-insensitive; also honor `"digest update"`):
+  - Run `python3 <skill-dir>/scripts/coord.py digest --json` (**without** `--only-if-active` so it always answers on demand).
+  - If any `waiting`/`ready` item has `media_paths` or `preview_url`, also run `coord.py inbox --html <tmp-path>` and render inline via `html_preview` -> `html_render`.
+  - Reply strictly in the clean, mobile-scannable **3-block format** (honoring `Reporting style`; zero raw ticket IDs like `T-12`, zero commit SHAs, zero raw file paths):
+    - **Moved** — what shipped, merged (grouped as release trains), or progressed since the last digest (or *"Nothing moved since the last update"* + brief active workstreams note).
+    - **#1 Slowdown & Fix** — top friction signal/blocker or Automated Looper action (or *"None right now"*).
+    - **Needs Your Tap** — decisions/approvals waiting on the user with crisp quick-reply choices (or *"Nothing waiting on you"*).
+  - Stamp `coord.py digest --mark-sent` (and `--mark-meta` if addressing a due 2h Meta check) so the next `"update digest"` only counts fresh movement.
 - **Activity-Gated Scheduled Rhythm (Zero Idle Spam)**:
   - **Periodic Active Report** (`coord.py digest --only-if-active --json`): drive via an unbound recurring scheduler (`schedule_task` or cron). When `emit: false`, **stay completely silent** (zero idle spam). When `emit: true`, post a crisp 3-block update — **Moved**, **#1 Slowdown & Fix**, **Needs Your Tap** — and stamp `--mark-sent`.
   - **Every-2-Hour Meta Zoom-Out** (`meta_check_due: true` in `digest`): pause to answer three Lead questions — *(1) Are we doing the right work? (2) Should we ship the merged release pile instead of stacking more PRs? (3) Should we scale up/down or are we missing anything big?* — adjust dispatch/releases accordingly, and stamp `--mark-meta`.
