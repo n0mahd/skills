@@ -62,6 +62,7 @@ A task is marked **Done** (in `board.md` and the native Tasks UI) ONLY after all
   - Running destructive database/infrastructure changes or altering production deploy/CI secrets
 
 ## Model Routing (Optional)
-- Implementation: inherit default
-- Research: inherit default
-- Review / Gap check: inherit default
+- **Low tier** (`<fast/efficient model, High effort — or flagship, Low effort>`): scripted deploys & release syncs, routine triage/status, scheduled Daily Sweeps & activity-gated digests, read-only codebase/ownership exploration, simple mechanical chores.
+- **Medium tier (default)** (`<flagship model, Medium effort>`): feature/bug implementation, independent non-pedantic reviews, PR fixers, QA/verification, automated Looper fixes.
+- **High tier** (`<flagship model, High/Extra-High effort — never max>`): complex architecture, hard multi-subsystem root-cause swarms, security/privacy/high-blast-radius changes (DB migrations, auth/secrets, tricky CI debugging).
+- **Guardrails**: Keep implementers, reviewers, PR fixers, and Loopers on the same `(model, effort)` pair for KV prefix-cache reuse (use Low tier for self-contained runs), and never route DB migrations, auth/secrets, or tricky CI debugging to the fast Low-tier model.

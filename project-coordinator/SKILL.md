@@ -151,7 +151,13 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
 
 ### Model & Role Routing
 - Honor any role/model preferences set in `.t3-project/instructions.md` (validated against `orchestrator_capabilities`).
-- **Tier reasoning effort by role first, match within each batch (never downgrade quality for cache hits):** when the configured model exposes an effort/thought-level option in `orchestrator_capabilities`, pass **`low`** for routine deploys, release staging, and lightweight triage/status checks, **`medium`** for standard implementation, code reviews, PR fixers, and QA/verification, and reserve **`high`** for complex architecture, tricky debugging, or security-sensitive work. Within a parallel batch of peers at the same tier (e.g., 4 `medium` implementation workers + their `medium` reviewers/fixers, or 3 `high` specialist auditors), keep the same `(model, effort)` pair so they naturally share the warmed KV prefix cache without sacrificing reasoning depth.
+- **3-Bucket Model Routing** (when configured models/effort options are available in `orchestrator_capabilities`):
+  - **Low tier** (*fast/efficient model at High effort*, or flagship model at Low effort): scripted deploys & release syncs, routine triage/status, scheduled Daily Sweeps & activity-gated digests, read-only codebase/ownership exploration, and simple mechanical chores.
+  - **Medium tier (default)** (*flagship model at Medium effort*): feature/bug implementation, independent non-pedantic reviews, PR fixers, QA/verification, and automated Looper fixes.
+  - **High tier** (*flagship model at High/Extra-High effort*, never `max`): complex architecture, hard multi-subsystem root-cause swarms, and security/privacy/high-blast-radius changes (DB migrations, auth/secrets, tricky CI debugging).
+- **Routing guardrails**:
+  - **Per-model KV prefix-cache rule**: KV caches do not cross between different models. Never split implementer vs. reviewer across models — keep implementers, reviewers, PR fixers, and Loopers on the same `(model, effort)` pair within a batch so they share the warmed prefix cache, and reserve the fast Low-tier model for self-contained runs.
+  - **Blast-radius guardrail**: Keep DB migrations, auth/secrets, and tricky CI debugging on flagship Medium/High, never on the fast Low-tier model.
 - **Parallel Root-Cause Swarm (escalation pattern)**: When a stubborn bug spans multiple independent suspect subsystems or survives a first fix attempt, do not burn sequential guess-and-patch cycles — fan out 2–3 parallel read-only specialist auditors (`references/worker-briefs.md` #6, using higher reasoning effort or an alternate strong model family from `orchestrator_capabilities`), converge on verified root causes, then dispatch one clean fix worker.
 - If the user hasn't configured custom model routing and no effort override is needed, omit `target` to inherit defaults rather than guessing.
 
