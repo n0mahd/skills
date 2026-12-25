@@ -150,6 +150,12 @@ Use the templates in `references/worker-briefs.md`. Every code-changing worker b
    - **Forbid L2 concurrent file writers** editing the same worktree and enforce a **hard depth cap of 2** (L2 never spawns L3).
 6. **Compact return contract**: Structured final message under 25 lines (status, branch, PR URL, files changed, verification summary explicitly separating real-target/visual proof from unit tests, memory updates, suspected gaps/follow-ups).
 
+### Compute Hygiene (Workers & Hosts)
+- **Disk-backed temp dirs**: Point `TMPDIR` and `GOTMPDIR` to a disk-backed scratch directory instead of RAM-backed `/tmp` tmpfs for builds, tests, and large artifacts.
+- **Headless by default**: Set `BROWSER=false` (and `--no-browser` for CLI auth) on headless Linux servers so workers never spawn stray GUI browsers.
+- **Bounded per-worker concurrency (`<=4`)**: Cap test/build pools (e.g., `--maxWorkers=4`, `-p 4`, `GOMAXPROCS=4`) so parallel worktrees do not thrash CPU/RAM.
+- **Deterministic cleanup (`finally`)**: Always clean up temp files, background servers, and browser processes in a `finally` / `trap ... EXIT` block.
+
 ### Model & Role Routing
 - Honor any role/model preferences set in `.t3-project/instructions.md` (validated against `orchestrator_capabilities`).
 - **3-Bucket Model Routing** (when configured models/effort options are available in `orchestrator_capabilities`):

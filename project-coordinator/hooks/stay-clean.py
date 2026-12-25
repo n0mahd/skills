@@ -30,6 +30,8 @@ ALLOWED_READ_NAMES = {
     "turbo.json", "cargo.toml", "go.work", "skill.md",
 }
 MAX_DIRECT_SOURCE_BYTES = 25 * 1024
+HEAD_BYTES = 64 * 1024
+TAIL_BYTES = 256 * 1024
 
 HEAVY_CMD_PATTERNS = [
     (re.compile(r"\bcargo\s+(build|test|clippy|check|run|fmt|nextest)\b"), "cargo build/test/clippy"),
@@ -144,15 +146,48 @@ def find_project_root(paths: list[str]) -> str | None:
     return None
 
 
+def read_head_tail_lines(
+    path: str,
+    head_bytes: int = HEAD_BYTES,
+    tail_bytes: int = TAIL_BYTES,
+) -> tuple[list[str], list[str]]:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size <= head_bytes + tail_bytes:
+            f.seek(0)
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+            return (lines, lines)
+        f.seek(0)
+        head_raw = f.read(head_bytes)
+        if not head_raw.endswith(b"\n"):
+            nl = head_raw.rfind(b"\n")
+            if nl != -1:
+                head_raw = head_raw[:nl]
+        head_lines = head_raw.decode("utf-8", errors="replace").splitlines()
+        start = max(0, size - tail_bytes - 1)
+        f.seek(start)
+        tail_raw = f.read(size - start)
+        if start > 0:
+            nl = tail_raw.find(b"\n")
+            if nl != -1:
+                tail_raw = tail_raw[nl + 1 :]
+        tail_lines = tail_raw.decode("utf-8", errors="replace").splitlines()
+        return (head_lines, tail_lines)
+
+
 def is_coordinator_session(transcript_path: str) -> bool:
     if not transcript_path or not os.path.isfile(transcript_path):
         return False
     try:
-        lines = open(transcript_path, "r", encoding="utf-8", errors="replace").readlines()
+        head_lines, tail_lines = read_head_tail_lines(transcript_path)
     except OSError:
         return False
 
-    sample = lines[:80] + (lines[-120:] if len(lines) > 80 else [])
+    if head_lines is tail_lines:
+        sample = head_lines[:80] + (head_lines[-120:] if len(head_lines) > 80 else [])
+    else:
+        sample = head_lines[:80] + tail_lines[-120:]
     first_user_checked = False
     for line in sample:
         line = line.strip()

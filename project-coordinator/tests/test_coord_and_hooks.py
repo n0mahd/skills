@@ -2,6 +2,7 @@
 """End-to-end test suite for Project Coordinator coord.py v2 ledger & CLI."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -370,6 +372,54 @@ class CoordV2TestCase(unittest.TestCase):
         st_json_cool = json.loads(self.run_coord("status", "--json").stdout)
         self.assertEqual(st_json_cool["friction_count"], 0)
         self.assertFalse(st_json_cool["looper_recommended"])
+
+    def test_08b_brief_budget_and_health_thresholds(self) -> None:
+        self.run_coord("init")
+        t3_dir = os.path.join(self.root, ".t3-project")
+        inst = os.path.join(t3_dir, "instructions.md")
+        mem = os.path.join(t3_dir, "memory.md")
+
+        def write_sizes(inst_n: int, mem_n: int) -> None:
+            with open(inst, "wb") as f:
+                f.write(b"i" * inst_n)
+            with open(mem, "wb") as f:
+                f.write(b"m" * mem_n)
+
+        # ok boundary: 10240 bytes
+        write_sizes(6000, 4240)
+        h_ok = json.loads(self.run_coord("health", "--json").stdout)
+        bb = h_ok["brief_budget"]
+        self.assertEqual(bb["instructions_bytes"], 6000)
+        self.assertEqual(bb["memory_bytes"], 4240)
+        self.assertEqual(bb["combined_bytes"], 10240)
+        self.assertEqual(bb["est_tokens"], round(10240 / 4))
+        self.assertEqual(bb["status"], "ok")
+
+        # warn boundary: 10241 bytes and 16384 bytes
+        for total in (10241, 16384):
+            write_sizes(total - 2000, 2000)
+            h_warn = json.loads(self.run_coord("health", "--json").stdout)
+            self.assertEqual(h_warn["brief_budget"]["status"], "warn")
+            self.assertEqual(h_warn["brief_budget"]["combined_bytes"], total)
+            self.assertEqual(h_warn["brief_budget"]["est_tokens"], round(total / 4))
+            txt_warn = self.run_coord("health").stdout.lower()
+            self.assertIn("warn", txt_warn)
+            self.assertIn("archive.md", txt_warn)
+
+        # bloat boundary: 16385 bytes -> verified across health, status, and digest --json
+        write_sizes(10000, 6385)
+        h_bloat = json.loads(self.run_coord("health", "--json").stdout)
+        self.assertEqual(h_bloat["brief_budget"]["status"], "bloat")
+        self.assertEqual(h_bloat["brief_budget"]["combined_bytes"], 16385)
+        self.assertEqual(h_bloat["brief_budget"]["est_tokens"], round(16385 / 4))
+        txt_bloat = self.run_coord("health").stdout.lower()
+        self.assertIn("bloat", txt_bloat)
+        self.assertIn("prune", txt_bloat)
+
+        st = json.loads(self.run_coord("status", "--json").stdout)
+        self.assertEqual(st["brief_budget"], h_bloat["brief_budget"])
+        dg = json.loads(self.run_coord("digest", "--json").stdout)
+        self.assertEqual(dg["brief_budget"], h_bloat["brief_budget"])
 
 
 HOOKS_DIR = os.path.join(REPO_ROOT, "project-coordinator", "hooks")
@@ -770,6 +820,195 @@ class HooksE2ETestCase(unittest.TestCase):
         self.assertIn("On-Demand Update Digest", both_msg)
         self.assertIn("Turn 20", both_msg)
         self.assertIn("update digest", both_msg)
+
+    def _run_hook_direct(
+        self,
+        script_name: str,
+        payload: dict,
+        env_extra: dict[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], float]:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HOOKS_DIR, script_name)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc, elapsed_ms
+
+    def test_16_large_5mib_transcript_bounded_reads_and_rotation_nudges(self) -> None:
+        tr = os.path.join(self.root, "large-5mib.jsonl")
+        pad = "x" * 2048
+        with open(tr, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": "/project-coordinator start"}) + "\n")
+            for i in range(2500):
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "text": pad, "idx": i}) + "\n")
+            f.write(json.dumps({"type": "USER_INPUT", "content": "status check"}) + "\n")
+            f.write(
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "python3 coord.py add --workstream Core --title 'Ship'"}},
+                        {"name": "update_steps", "args": {"steps": [{"title": "Ship — queued next", "status": "pending"}]}},
+                    ],
+                })
+                + "\n"
+            )
+        self.assertGreaterEqual(os.path.getsize(tr), 5 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            base_env = {"TMPDIR": isolated_tmp}
+
+            # 1) stay-clean.py: bounded read detects coordinator session and denies product edit in <200ms
+            r_sc, ms_sc = self._run_hook_direct(
+                "stay-clean.py",
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": self.root,
+                    "transcriptPath": tr,
+                    "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(self.root, "app.py")}},
+                },
+                env_extra=base_env,
+            )
+            self.assertEqual(json.loads(r_sc.stdout)["decision"], "deny")
+            self.assertLess(ms_sc, 200.0, f"stay-clean.py too slow on 5 MiB transcript: {ms_sc:.1f}ms")
+
+            # 2) cadence-refresh.py: >=4 MiB warning on invocationNum=0 in <200ms, silent on invocationNum!=0
+            r_cr, ms_cr = self._run_hook_direct(
+                "cadence-refresh.py",
+                {
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                    "cwd": self.root,
+                    "transcriptPath": tr,
+                    "lastUserInput": "status check",
+                },
+                env_extra=base_env,
+            )
+            cr_msg = json.loads(r_cr.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Context-Rotation Warning", cr_msg)
+            self.assertNotIn("URGENT", cr_msg)
+            self.assertLess(ms_cr, 200.0, f"cadence-refresh.py too slow on 5 MiB transcript: {ms_cr:.1f}ms")
+
+            r_cr_inner, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 2,
+                    "cwd": self.root,
+                    "transcriptPath": tr,
+                    "lastUserInput": "status check",
+                },
+                env_extra=base_env,
+            )
+            self.assertEqual(json.loads(r_cr_inner.stdout), {})
+
+            # 3) task-sync.py: >=4 MiB rotation warning in <200ms
+            r_ts, ms_ts = self._run_hook_direct(
+                "task-sync.py",
+                {
+                    "hookEventName": "Stop",
+                    "cwd": self.root,
+                    "transcriptPath": tr,
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+                env_extra=base_env,
+            )
+            ts_out = json.loads(r_ts.stdout)
+            self.assertEqual(ts_out["decision"], "continue")
+            self.assertIn("Context-rotation warning", ts_out["reason"])
+            self.assertLess(ms_ts, 200.0, f"task-sync.py too slow on 5 MiB transcript: {ms_ts:.1f}ms")
+
+            # 4) 2x threshold (>=8 MiB default; tested via COORD_TRANSCRIPT_WARN_BYTES=2MiB so 5MiB >= 4MiB = 2x)
+            urgent_env = {**base_env, "COORD_TRANSCRIPT_WARN_BYTES": str(2 * 1024 * 1024)}
+            r_cr_urg, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                    "cwd": self.root,
+                    "transcriptPath": tr,
+                    "lastUserInput": "status check",
+                },
+                env_extra=urgent_env,
+            )
+            self.assertIn("URGENT Context-Rotation Prompt", json.loads(r_cr_urg.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            r_ts_urg, _ = self._run_hook_direct(
+                "task-sync.py",
+                {
+                    "hookEventName": "Stop",
+                    "cwd": self.root,
+                    "transcriptPath": tr,
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+                env_extra=urgent_env,
+            )
+            self.assertIn("URGENT context-rotation prompt", json.loads(r_ts_urg.stdout)["reason"])
+
+    def test_17_cadence_refresh_incremental_turn_cache(self) -> None:
+        entries = [{"type": "USER_INPUT", "content": "/project-coordinator go"}] + [
+            {"type": "USER_INPUT", "content": f"msg {i}"} for i in range(16)
+        ]
+        tr = self.write_transcript(entries)  # 17 turns
+        cache_key = hashlib.sha256(os.path.realpath(tr).encode("utf-8")).hexdigest()[:16]
+
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            env = {"TMPDIR": isolated_tmp}
+            cpath = os.path.join(isolated_tmp, f"coord-turn-cache-{cache_key}.json")
+
+            # Cold scan: 17 turns -> next turn 18 (silent) and cache populated
+            r1, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            self.assertEqual(json.loads(r1.stdout), {})
+            self.assertTrue(os.path.isfile(cpath))
+            with open(cpath, "r", encoding="utf-8") as cf:
+                c1 = json.load(cf)
+            self.assertEqual(c1["turns"], 17)
+            self.assertEqual(c1["byte_offset"], os.path.getsize(tr))
+            self.assertEqual(c1["inode"], os.stat(tr).st_ino)
+
+            # Append 2 more turns (now 19 -> next turn 20): incremental scan updates cache & fires Turn 20
+            with open(tr, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "msg 16"}) + "\n")
+                f.write(json.dumps({"type": "USER_INPUT", "content": "msg 17"}) + "\n")
+            r2, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            msg2 = json.loads(r2.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Turn 20", msg2)
+            with open(cpath, "r", encoding="utf-8") as cf:
+                c2 = json.load(cf)
+            self.assertEqual(c2["turns"], 19)
+            self.assertEqual(c2["byte_offset"], os.path.getsize(tr))
+
+            # Truncate/shrink file back to 5 turns: streaming fallback resets cache accurately
+            with open(tr, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "/project-coordinator go"}) + "\n")
+                for i in range(4):
+                    f.write(json.dumps({"type": "USER_INPUT", "content": f"short {i}"}) + "\n")
+            r3, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            self.assertEqual(json.loads(r3.stdout), {})
+            with open(cpath, "r", encoding="utf-8") as cf:
+                c3 = json.load(cf)
+            self.assertEqual(c3["turns"], 5)
+            self.assertEqual(c3["byte_offset"], os.path.getsize(tr))
 
 
 if __name__ == "__main__":

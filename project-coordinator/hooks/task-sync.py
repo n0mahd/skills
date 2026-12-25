@@ -15,6 +15,11 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
+
+HEAD_BYTES = 64 * 1024
+TAIL_BYTES = 256 * 1024
+DEFAULT_TRANSCRIPT_WARN_BYTES = 4 * 1024 * 1024
 
 TASK_TOOLS = {"TaskCreate", "TaskUpdate", "TodoWrite", "update_plan", "update_steps", "todowrite"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "edit_file", "write_file", "apply_patch"}
@@ -133,18 +138,169 @@ def mutated(name: str, raw) -> bool:
     return False
 
 
+def read_head_tail_lines(
+    path: str,
+    head_bytes: int = HEAD_BYTES,
+    tail_bytes: int = TAIL_BYTES,
+) -> tuple[list[str], list[str]]:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size <= head_bytes + tail_bytes:
+            f.seek(0)
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+            return (lines, lines)
+        f.seek(0)
+        head_raw = f.read(head_bytes)
+        if not head_raw.endswith(b"\n"):
+            nl = head_raw.rfind(b"\n")
+            if nl != -1:
+                head_raw = head_raw[:nl]
+        head_lines = head_raw.decode("utf-8", errors="replace").splitlines()
+        start = max(0, size - tail_bytes - 1)
+        f.seek(start)
+        tail_raw = f.read(size - start)
+        if start > 0:
+            nl = tail_raw.find(b"\n")
+            if nl != -1:
+                tail_raw = tail_raw[nl + 1 :]
+        tail_lines = tail_raw.decode("utf-8", errors="replace").splitlines()
+        return (head_lines, tail_lines)
+
+
+def get_transcript_warn_bytes() -> int:
+    raw = os.environ.get("COORD_TRANSCRIPT_WARN_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TRANSCRIPT_WARN_BYTES
+
+
+def turn_cache_path(transcript_path: str) -> str:
+    key = hashlib.sha256(os.path.realpath(transcript_path).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"coord-turn-cache-{key}.json")
+
+
+def _is_user_turn_bytes(raw_line: bytes) -> bool:
+    if (
+        b'"USER_INPUT"' not in raw_line
+        and b'"type":"user"' not in raw_line
+        and b'"type": "user"' not in raw_line
+        and b'"role":"user"' not in raw_line
+        and b'"role": "user"' not in raw_line
+    ):
+        return False
+    try:
+        e = json.loads(raw_line.decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+    return isinstance(e, dict) and is_user_turn(e)
+
+
+def _boundary_fingerprint(f, offset: int) -> str:
+    if offset <= 0:
+        return ""
+    h = hashlib.sha256()
+    f.seek(0)
+    h.update(f.read(min(64, offset)))
+    tail_start = max(0, offset - 64)
+    f.seek(tail_start)
+    h.update(f.read(offset - tail_start))
+    return h.hexdigest()[:16]
+
+
+def count_user_turns_cached(transcript_path: str) -> int:
+    try:
+        st = os.stat(transcript_path)
+    except OSError:
+        return 0
+    inode, size = st.st_ino, st.st_size
+    cpath = turn_cache_path(transcript_path)
+
+    cached_offset = 0
+    cached_turns = 0
+    cached_fp = ""
+    cache_candidate = False
+    if os.path.isfile(cpath):
+        try:
+            with open(cpath, "r", encoding="utf-8") as cf:
+                c = json.load(cf)
+            if (
+                isinstance(c, dict)
+                and c.get("inode") == inode
+                and isinstance(c.get("byte_offset"), int)
+                and isinstance(c.get("turns"), int)
+                and isinstance(c.get("boundary_fp"), str)
+                and 0 <= c["byte_offset"] <= size
+            ):
+                cached_offset = c["byte_offset"]
+                cached_turns = c["turns"]
+                cached_fp = c["boundary_fp"]
+                cache_candidate = True
+        except Exception:
+            pass
+
+    persisted_offset = 0
+    persisted_turns = 0
+    trailing_turns = 0
+    new_fp = ""
+    try:
+        with open(transcript_path, "rb") as f:
+            if cache_candidate and _boundary_fingerprint(f, cached_offset) == cached_fp:
+                if cached_offset == size:
+                    return cached_turns
+                persisted_offset = cached_offset
+                persisted_turns = cached_turns
+            f.seek(persisted_offset)
+            for raw_line in f:
+                is_turn = _is_user_turn_bytes(raw_line)
+                if raw_line.endswith(b"\n"):
+                    persisted_offset += len(raw_line)
+                    if is_turn:
+                        persisted_turns += 1
+                else:
+                    if is_turn:
+                        trailing_turns += 1
+            new_fp = _boundary_fingerprint(f, persisted_offset)
+    except OSError:
+        return persisted_turns
+
+    try:
+        tmp = f"{cpath}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as wf:
+            json.dump(
+                {"inode": inode, "byte_offset": persisted_offset, "turns": persisted_turns, "boundary_fp": new_fp},
+                wf,
+            )
+        os.replace(tmp, cpath)
+    except OSError:
+        pass
+
+    return persisted_turns + trailing_turns
+
+
 def inspect_transcript(transcript_path: str) -> dict:
-    res = {"active_session": False, "mutated": False, "synced_after": True, "latest_tokens": 0, "user_turns": 0}
+    res = {"active_session": False, "mutated": False, "synced_after": True, "latest_tokens": 0, "user_turns": 0, "transcript_bytes": 0}
     if not transcript_path or not os.path.isfile(transcript_path):
         return res
     try:
-        all_lines = open(transcript_path, "r", encoding="utf-8", errors="replace").readlines()
+        res["transcript_bytes"] = os.path.getsize(transcript_path)
+        head_lines, tail_lines = read_head_tail_lines(transcript_path)
     except OSError:
         return res
 
+    sample = (
+        head_lines[:80] + (head_lines[-120:] if len(head_lines) > 80 else [])
+        if head_lines is tail_lines
+        else head_lines[:80] + tail_lines[-120:]
+    )
     first_user_checked = False
     is_active = False
-    for line in all_lines[:80] + (all_lines[-120:] if len(all_lines) > 80 else []):
+    for line in sample:
         line = line.strip()
         if not line:
             continue
@@ -184,19 +340,10 @@ def inspect_transcript(transcript_path: str) -> dict:
     if not is_active:
         return res
 
-    turns = 0
-    for line in all_lines:
-        if '"USER_INPUT"' in line or '"type":"user"' in line or '"type": "user"' in line or '"role":"user"' in line or '"role": "user"' in line:
-            try:
-                e = json.loads(line)
-                if isinstance(e, dict) and is_user_turn(e):
-                    turns += 1
-            except Exception:
-                pass
-    res["user_turns"] = turns
+    res["user_turns"] = count_user_turns_cached(transcript_path)
 
     last_mut, last_task, step = -1, -1, 0
-    for line in all_lines[-400:]:
+    for line in tail_lines[-400:]:
         line = line.strip()
         if not line:
             continue
@@ -229,9 +376,13 @@ def inspect_transcript(transcript_path: str) -> dict:
 
 def check_context_health(t3dir: str, transcript_path: str, is_busy: bool, info: dict) -> str | None:
     toks, turns = info["latest_tokens"], info["user_turns"]
+    size_bytes = int(info.get("transcript_bytes") or 0)
+    warn_bytes = get_transcript_warn_bytes()
+    urgent_bytes = warn_bytes * 2
+    sb = 2 if size_bytes >= urgent_bytes else (1 if size_bytes >= warn_bytes else 0)
     tb = max((t for t in (BUSY_TOKENS if is_busy else IDLE_TOKENS) if toks >= t), default=0)
     ub = max((t for t in (BUSY_TURNS if is_busy else IDLE_TURNS) if turns >= t), default=0)
-    if not tb and not ub:
+    if not tb and not ub and not sb:
         return None
     sp = os.path.join(t3dir, ".hook-state.json")
     st = {}
@@ -241,7 +392,7 @@ def check_context_health(t3dir: str, transcript_path: str, is_busy: bool, info: 
         except Exception:
             st = {}
     key = hashlib.sha256((transcript_path or t3dir).encode("utf-8")).hexdigest()[:12]
-    tag = f"tok:{tb}:turn:{ub}"
+    tag = f"tok:{tb}:turn:{ub}:sz:{sb}"
     nudged = st.get("context_nudged") if isinstance(st.get("context_nudged"), dict) else {}
     if nudged.get(key) == tag:
         return None
@@ -251,8 +402,20 @@ def check_context_health(t3dir: str, transcript_path: str, is_busy: bool, info: 
         json.dump(st, open(sp, "w", encoding="utf-8"), indent=2)
     except OSError:
         pass
-    metric = f"~{toks // 1000}k tokens" if tb else f"{turns} turns"
     timing = "next idle moment" if is_busy else "now"
+    if sb == 2:
+        size_mib = size_bytes / (1024 * 1024)
+        return (
+            f"URGENT context-rotation prompt (transcript {size_mib:.1f} MiB): post a single 1-line note "
+            "(DO NOT repeat your prior reply) advising rotating to a fresh Coordinator thread or running `/compact` now."
+        )
+    if sb == 1:
+        size_mib = size_bytes / (1024 * 1024)
+        return (
+            f"Context-rotation warning (transcript {size_mib:.1f} MiB): post a single 1-line note "
+            f"(DO NOT repeat your prior reply) suggesting `/compact` or rotating to a fresh Coordinator thread at the {timing}."
+        )
+    metric = f"~{toks // 1000}k tokens" if tb else f"{turns} turns"
     return f"Context-health checkpoint ({metric}): post a single 1-line note (DO NOT repeat your prior reply) suggesting `/compact` or rotating to a fresh Coordinator thread at the {timing}."
 
 

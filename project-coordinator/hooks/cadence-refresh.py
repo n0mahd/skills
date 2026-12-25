@@ -3,12 +3,17 @@
 
 Supports Claude Code (`UserPromptSubmit`), Codex (`BeforeAgent`), and Antigravity (`PreInvocation`, `invocationNum == 0`).
 """
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 
 REFRESH_INTERVAL = 20
+HEAD_BYTES = 64 * 1024
+TAIL_BYTES = 256 * 1024
+DEFAULT_TRANSCRIPT_WARN_BYTES = 4 * 1024 * 1024
 MARKERS = ("project-coordinator", ".t3-project/board.md", ".t3-project/instructions.md", "coord.py")
 UPDATE_DIGEST_RE = re.compile(r"\b(?:update\s+digest|digest\s+update)\b", re.IGNORECASE)
 BARE_UPDATE_DIGEST_RE = re.compile(
@@ -70,37 +75,203 @@ def _text_from_content(content: object) -> str:
     return ""
 
 
-def inspect_session(transcript_path: str) -> tuple[bool, int, list[str]]:
-    if not transcript_path or not os.path.isfile(transcript_path):
-        return (False, 0, [])
+def read_head_tail_lines(
+    path: str,
+    head_bytes: int = HEAD_BYTES,
+    tail_bytes: int = TAIL_BYTES,
+) -> tuple[list[str], list[str]]:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size <= head_bytes + tail_bytes:
+            f.seek(0)
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+            return (lines, lines)
+        f.seek(0)
+        head_raw = f.read(head_bytes)
+        if not head_raw.endswith(b"\n"):
+            nl = head_raw.rfind(b"\n")
+            if nl != -1:
+                head_raw = head_raw[:nl]
+        head_lines = head_raw.decode("utf-8", errors="replace").splitlines()
+        start = max(0, size - tail_bytes - 1)
+        f.seek(start)
+        tail_raw = f.read(size - start)
+        if start > 0:
+            nl = tail_raw.find(b"\n")
+            if nl != -1:
+                tail_raw = tail_raw[nl + 1 :]
+        tail_lines = tail_raw.decode("utf-8", errors="replace").splitlines()
+        return (head_lines, tail_lines)
+
+
+def get_transcript_warn_bytes() -> int:
+    raw = os.environ.get("COORD_TRANSCRIPT_WARN_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TRANSCRIPT_WARN_BYTES
+
+
+def turn_cache_path(transcript_path: str) -> str:
+    key = hashlib.sha256(os.path.realpath(transcript_path).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"coord-turn-cache-{key}.json")
+
+
+def _is_user_turn_bytes(raw_line: bytes) -> bool:
+    if (
+        b'"USER_INPUT"' not in raw_line
+        and b'"type":"user"' not in raw_line
+        and b'"type": "user"' not in raw_line
+        and b'"role":"user"' not in raw_line
+        and b'"role": "user"' not in raw_line
+    ):
+        return False
     try:
-        lines = open(transcript_path, "r", encoding="utf-8", errors="replace").readlines()
+        e = json.loads(raw_line.decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(e, dict):
+        return False
+    t = e.get("type")
+    if t == "USER_INPUT":
+        return True
+    if t == "user":
+        c = (e.get("message") or {}).get("content")
+        return bool(
+            (isinstance(c, str) and c.strip())
+            or (isinstance(c, list) and any(isinstance(b, dict) and b.get("type") != "tool_result" for b in c))
+        )
+    if t == "response_item":
+        p = e.get("payload") or {}
+        return p.get("type") == "message" and p.get("role") == "user"
+    return False
+
+
+def _boundary_fingerprint(f, offset: int) -> str:
+    if offset <= 0:
+        return ""
+    h = hashlib.sha256()
+    f.seek(0)
+    h.update(f.read(min(64, offset)))
+    tail_start = max(0, offset - 64)
+    f.seek(tail_start)
+    h.update(f.read(offset - tail_start))
+    return h.hexdigest()[:16]
+
+
+def count_user_turns_cached(transcript_path: str) -> int:
+    try:
+        st = os.stat(transcript_path)
     except OSError:
-        return (False, 0, [])
-    sample = "".join(lines[:60] + lines[-120:]).lower()
+        return 0
+    inode, size = st.st_ino, st.st_size
+    cpath = turn_cache_path(transcript_path)
+
+    cached_offset = 0
+    cached_turns = 0
+    cached_fp = ""
+    cache_candidate = False
+    if os.path.isfile(cpath):
+        try:
+            with open(cpath, "r", encoding="utf-8") as cf:
+                c = json.load(cf)
+            if (
+                isinstance(c, dict)
+                and c.get("inode") == inode
+                and isinstance(c.get("byte_offset"), int)
+                and isinstance(c.get("turns"), int)
+                and isinstance(c.get("boundary_fp"), str)
+                and 0 <= c["byte_offset"] <= size
+            ):
+                cached_offset = c["byte_offset"]
+                cached_turns = c["turns"]
+                cached_fp = c["boundary_fp"]
+                cache_candidate = True
+        except Exception:
+            pass
+
+    persisted_offset = 0
+    persisted_turns = 0
+    trailing_turns = 0
+    new_fp = ""
+    try:
+        with open(transcript_path, "rb") as f:
+            if cache_candidate and _boundary_fingerprint(f, cached_offset) == cached_fp:
+                if cached_offset == size:
+                    return cached_turns
+                persisted_offset = cached_offset
+                persisted_turns = cached_turns
+            f.seek(persisted_offset)
+            for raw_line in f:
+                is_turn = _is_user_turn_bytes(raw_line)
+                if raw_line.endswith(b"\n"):
+                    persisted_offset += len(raw_line)
+                    if is_turn:
+                        persisted_turns += 1
+                else:
+                    if is_turn:
+                        trailing_turns += 1
+            new_fp = _boundary_fingerprint(f, persisted_offset)
+    except OSError:
+        return persisted_turns
+
+    try:
+        tmp = f"{cpath}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as wf:
+            json.dump(
+                {"inode": inode, "byte_offset": persisted_offset, "turns": persisted_turns, "boundary_fp": new_fp},
+                wf,
+            )
+        os.replace(tmp, cpath)
+    except OSError:
+        pass
+
+    return persisted_turns + trailing_turns
+
+
+def build_rotation_nudge(size_bytes: int) -> str:
+    warn_bytes = get_transcript_warn_bytes()
+    urgent_bytes = warn_bytes * 2
+    if size_bytes < warn_bytes:
+        return ""
+    size_mib = size_bytes / (1024 * 1024)
+    if size_bytes >= urgent_bytes:
+        urgent_mib = urgent_bytes / (1024 * 1024)
+        return (
+            f"[Coordinator URGENT Context-Rotation Prompt — transcript {size_mib:.1f} MiB >= {urgent_mib:.1f} MiB]\n"
+            "Transcript is oversized; rotate to a fresh Coordinator thread (or `/compact`) now — "
+            "all durable state is safely persisted in `.t3-project/coord.db`."
+        )
+    warn_mib = warn_bytes / (1024 * 1024)
+    return (
+        f"[Coordinator Context-Rotation Warning — transcript {size_mib:.1f} MiB >= {warn_mib:.1f} MiB]\n"
+        "Context is growing large; consider running `/compact` or rotating to a fresh Coordinator thread "
+        "at the next idle pause to avoid expensive uncached re-prefills."
+    )
+
+
+def inspect_session(transcript_path: str) -> tuple[bool, int, list[str], int]:
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return (False, 0, [], 0)
+    try:
+        size_bytes = os.path.getsize(transcript_path)
+        head_lines, tail_lines = read_head_tail_lines(transcript_path)
+    except OSError:
+        return (False, 0, [], 0)
+    if head_lines is tail_lines:
+        sample_lines = head_lines[:60] + (head_lines[-120:] if len(head_lines) > 60 else [])
+    else:
+        sample_lines = head_lines[:60] + tail_lines[-120:]
+    sample = "\n".join(sample_lines).lower()
     if not any(m in sample for m in MARKERS):
-        return (False, 0, lines)
-    turns = 0
-    for line in lines:
-        if '"USER_INPUT"' in line or '"type":"user"' in line or '"type": "user"' in line or '"role":"user"' in line or '"role": "user"' in line:
-            try:
-                e = json.loads(line)
-                if not isinstance(e, dict):
-                    continue
-                t = e.get("type")
-                if t == "USER_INPUT":
-                    turns += 1
-                elif t == "user":
-                    c = (e.get("message") or {}).get("content")
-                    if (isinstance(c, str) and c.strip()) or (isinstance(c, list) and any(isinstance(b, dict) and b.get("type") != "tool_result" for b in c)):
-                        turns += 1
-                elif t == "response_item":
-                    p = e.get("payload") or {}
-                    if p.get("type") == "message" and p.get("role") == "user":
-                        turns += 1
-            except Exception:
-                pass
-    return (True, turns, lines)
+        return (False, 0, tail_lines, size_bytes)
+    turns = count_user_turns_cached(transcript_path)
+    return (True, turns, tail_lines, size_bytes)
 
 
 def extract_user_prompt(data: dict, transcript_lines: list[str]) -> str:
@@ -225,13 +396,14 @@ def main() -> int:
     if not root:
         return allow(is_ag)
 
-    ok, turns, transcript_lines = inspect_session(data.get("transcript_path") or data.get("transcriptPath") or "")
+    ok, turns, transcript_lines, size_bytes = inspect_session(data.get("transcript_path") or data.get("transcriptPath") or "")
     cleaned_prompt = clean_user_prompt(extract_user_prompt(data, transcript_lines))
     bare_exact = bool(cleaned_prompt and BARE_UPDATE_DIGEST_RE.fullmatch(cleaned_prompt))
     want_digest = bool(cleaned_prompt and UPDATE_DIGEST_RE.search(cleaned_prompt) and (ok or bare_exact))
     want_cadence = bool(ok and (turns + 1) % REFRESH_INTERVAL == 0)
+    rotation_nudge = build_rotation_nudge(size_bytes) if ok else ""
 
-    if not want_digest and not want_cadence:
+    if not want_digest and not want_cadence and not rotation_nudge:
         return allow(is_ag)
 
     goal, style = extract_goal_and_style(root)
@@ -240,6 +412,8 @@ def main() -> int:
         parts.append(build_digest_directive(root, style))
     if want_cadence:
         parts.append(build_cadence_refresh(turns + 1, goal, style))
+    if rotation_nudge:
+        parts.append(rotation_nudge)
     msg = "\n\n".join(parts)
 
     if is_ag:
