@@ -30,6 +30,9 @@ EXIT_STATUSES = ("done", "canceled")
 VALID_STATUSES = OPEN_STATUSES + EXIT_STATUSES
 VALID_KINDS = ("assigned", "subtask", "gap")
 
+BRIEF_BUDGET_OK_BYTES = 10240
+BRIEF_BUDGET_WARN_BYTES = 16384
+
 TASK_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("handoff", "TEXT NOT NULL DEFAULT ''"),
     ("preview_url", "TEXT NOT NULL DEFAULT ''"),
@@ -1026,10 +1029,54 @@ def evaluate_looper(
     return friction_signals, len(friction_notes), looper_recommended
 
 
+def compute_brief_budget(t3_dir: str) -> dict[str, Any]:
+    inst_path = os.path.join(t3_dir, "instructions.md")
+    mem_path = os.path.join(t3_dir, "memory.md")
+    try:
+        instructions_bytes = os.path.getsize(inst_path) if os.path.isfile(inst_path) else 0
+    except OSError:
+        instructions_bytes = 0
+    try:
+        memory_bytes = os.path.getsize(mem_path) if os.path.isfile(mem_path) else 0
+    except OSError:
+        memory_bytes = 0
+    combined_bytes = instructions_bytes + memory_bytes
+    est_tokens = round(combined_bytes / 4)
+    if combined_bytes <= BRIEF_BUDGET_OK_BYTES:
+        status = "ok"
+    elif combined_bytes <= BRIEF_BUDGET_WARN_BYTES:
+        status = "warn"
+    else:
+        status = "bloat"
+    return {
+        "instructions_bytes": instructions_bytes,
+        "memory_bytes": memory_bytes,
+        "combined_bytes": combined_bytes,
+        "est_tokens": est_tokens,
+        "status": status,
+    }
+
+
+def brief_budget_recommendation(budget: dict[str, Any]) -> str:
+    status = budget["status"]
+    if status == "bloat":
+        return (
+            "Standing brief exceeds 16 KiB (bloat): prune resolved items from .t3-project/memory.md "
+            "into .t3-project/archive.md and tighten .t3-project/instructions.md so every worker prompt stays lean."
+        )
+    if status == "warn":
+        return (
+            "Standing brief exceeds 10 KiB (warn): prune stale entries from .t3-project/memory.md "
+            "and archive resolved history to .t3-project/archive.md."
+        )
+    return "Standing brief is within the 10 KiB budget."
+
+
 def build_digest_data(
     conn: sqlite3.Connection,
     meta_hours: float = 2.0,
     looper_threshold: int = 2,
+    t3_dir: str = "",
 ) -> dict[str, Any]:
     now_str = utc_now()
     now_dt = parse_utc(now_str) or dt.datetime.now(dt.timezone.utc)
@@ -1147,6 +1194,7 @@ def build_digest_data(
         "meta_prompts": list(META_CHECK_PROMPTS) if meta_check_due else [],
         "friction_signals": friction_signals,
         "looper_recommended": looper_recommended,
+        "brief_budget": compute_brief_budget(t3_dir) if t3_dir else compute_brief_budget("."),
     }
 
 
@@ -1343,6 +1391,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("locks", help="List active unexpired locks")
     sub.add_parser("tasks-ui", help="Emit plain-English PM Tasks UI JSON items")
     sub.add_parser("render", help="Re-render .t3-project/board.md from coord.db")
+
+    hl_p = sub.add_parser("health", help="Report standing brief budget (instructions.md + memory.md) and hygiene recommendations")
+    hl_p.add_argument("--json", dest="cmd_json", action="store_true")
 
     args = p.parse_args(argv)
     as_json = bool(args.json or getattr(args, "cmd_json", False))
@@ -1643,6 +1694,7 @@ def main(argv: list[str] | None = None) -> int:
                 conn,
                 meta_hours=args.meta_hours,
                 looper_threshold=args.looper_threshold,
+                t3_dir=os.path.dirname(db_path),
             )
             if args.only_if_active and not payload["is_active"]:
                 idle_payload = {"emit": False, "reason": "idle"}
@@ -1700,6 +1752,18 @@ def main(argv: list[str] | None = None) -> int:
             items = plain_tasks_ui_items(conn)
             return emit(items, True)
 
+        if args.cmd == "health":
+            budget = compute_brief_budget(os.path.dirname(db_path))
+            rec = brief_budget_recommendation(budget)
+            payload = {"brief_budget": budget, "recommendation": rec}
+            txt_lines = [
+                f"Brief budget: {budget['combined_bytes']} bytes (~{budget['est_tokens']} est. tokens) [{budget['status']}]",
+                f"  instructions.md: {budget['instructions_bytes']} bytes",
+                f"  memory.md:       {budget['memory_bytes']} bytes",
+                f"Recommendation: {rec}",
+            ]
+            return emit(payload, as_json, "\n".join(txt_lines))
+
         if args.cmd == "status":
             purge_expired_locks(conn)
             counts = {r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()}
@@ -1712,6 +1776,7 @@ def main(argv: list[str] | None = None) -> int:
             merged_rows = [t for t in open_tasks if t["status"] == "merged"]
             release_trains = serialize_trains(group_release_trains(merged_rows))
             _, friction_count, looper_recommended = evaluate_looper(conn, open_tasks)
+            brief_budget = compute_brief_budget(os.path.dirname(db_path))
             payload = {
                 "counts": counts,
                 "open_tasks": open_tasks,
@@ -1720,6 +1785,7 @@ def main(argv: list[str] | None = None) -> int:
                 "release_trains": release_trains,
                 "friction_count": friction_count,
                 "looper_recommended": looper_recommended,
+                "brief_budget": brief_budget,
                 "recent_announce": announces,
                 "recent_notes": notes,
                 "tasks_ui": ui_items,
@@ -1730,6 +1796,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"Counts: {counts} | Unblocked queued: {[u['id'] for u in unblocked]} "
                 f"| Active locks: {[l['resource'] for l in locks]} | Friction signals: {friction_count}"
                 + (" | Looper: recommended" if looper_recommended else "")
+                + f" | Brief budget: {brief_budget['combined_bytes']}B (~{brief_budget['est_tokens']} tok, {brief_budget['status']})"
             ]
             if release_trains:
                 tr_summary = ", ".join(f"{tr['group']}({tr['count']})" for tr in release_trains)

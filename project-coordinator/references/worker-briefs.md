@@ -31,6 +31,12 @@ Run and verify before reporting done:
 - **Repo verification skill (if present, e.g. `.agents/skills/verify/SKILL.md`):** Read and run its required proof steps for every surface you touched.
 - **No unit-test-only sign-off on user-visible changes:** If you changed UI, layout, CSS, desktop/mobile apps, overlays, or live runtime behavior, run the real target (app/browser/CLI), capture real screenshots of every affected state, and visually inspect every screenshot before reporting done. Never claim a visual or runtime bug is fixed from unit tests or mocks alone; if the target environment is unavailable, mark Status as `Blocked` or explicitly list what remains unverified.
 
+## Compute Hygiene
+- Use disk-backed `TMPDIR`/`GOTMPDIR` (avoid filling RAM-backed `/tmp` tmpfs on large builds/tests).
+- Run headless (`BROWSER=false`); never launch GUI browsers on headless Linux servers.
+- Bound per-worker parallelism to `<=4` (e.g., `--maxWorkers=4`, `-p 4`, `GOMAXPROCS=4`).
+- Clean up temp dirs, background servers, and browser processes in `finally` / `trap ... EXIT`.
+
 ## Sub-agents (Level 2)
 <Choose one:>
 - **Not authorized**: Do this work directly without spawning sub-agents.
