@@ -67,8 +67,10 @@ On Btrfs, XFS (with reflink), ZFS, or APFS, copying a pre-warmed directory with 
 
 Prefer letting agents spawn as many concurrent worktrees as needed while automatically reclaiming dead state in the background:
 
-1. **Enable the harness's built-in cleanup first** (auto-delete worktrees on merge, thread delete, or unchanged state).
-2. **Optional background janitor** (e.g., systemd user timer / launchd every 6h) for worktrees outside the harness's view (such as `.claude/worktrees`) and multi-GB idle build folders. Enforce these six safety invariants:
+1. **Enable the harness's built-in cleanup first** (auto-delete worktrees on merge, thread delete, or unchanged state — e.g., `~/.t3/worktrees`).
+2. **Audit `.claude/worktrees` alongside harness-managed worktrees:** Agents or CLI sessions that create repo-local `.claude/worktrees/*` checkouts live outside central harness garbage collection and quietly accumulate stale branches, `node_modules/`, and `target/` directories. Include `<repo>/.claude/worktrees` in both `scripts/audit-host.sh` checks and your janitor's scan roots, and run `git worktree prune` in the parent repo after removing dead entries.
+3. **Keep coordinator briefs lean:** Check `.t3-project/{instructions,memory}.md` sizes (`>10 KiB` warn, `>16 KiB` bloat) so parallel agents do not pay unnecessary prompt-token overhead on every turn.
+4. **Optional background janitor** (e.g., systemd user timer / launchd every 6h) for worktrees outside the harness's view and multi-GB idle build folders. Enforce these six safety invariants:
    - **Active-process guard:** Scan `/proc/*/cwd` (or `lsof` on macOS) and skip any worktree with a running process inside it.
    - **Recency guard:** Never delete worktrees modified within the last 24h (check directory mtime, `HEAD`, and `logs/HEAD` — **never** `.git/.../index`, because `git status` updates `index` mtime).
    - **Dirty guard:** Never delete a worktree with non-empty `git status --porcelain`.
@@ -76,9 +78,31 @@ Prefer letting agents spawn as many concurrent worktrees as needed while automat
    - **No artificial active cap:** Keep active/parked unmerged workflows unlimited; reclaim only purely regenerable build directories (`target`, `desktop/target`, `test-output`, `.next`, `.turbo`, `node_modules/.cache`) inside idle (>12h) worktrees beyond the 2 newest per project.
    - **Prune metadata:** Run `git worktree prune` on each main repo and always verify with `--dry-run` before the first live run.
 
-## 6. RAM Triage Checklist
+## 6. The `/tmp` `tmpfs` RAM Exhaustion Trap
 
-When a dev machine swaps during multi-agent runs, verify *what* holds RSS before blaming the language or harness:
+On most Linux distributions, `/tmp` is mounted as a RAM-backed `tmpfs` (commonly sized to 50% of physical RAM). Under parallel-agent workloads, build and test tools that write caches or build trees into `/tmp` silently consume gigabytes of RAM (or zram/swap) **without showing up in per-process RSS**:
+- Go compiler temp trees (`/tmp/go-build*`)
+- Node.js v8 compile caches (`/tmp/node-compile-cache*`)
+- Jest / test-runner caches (`/tmp/jest_*`)
+- Out-of-tree Linux kernel or C/C++ builds (`make O=/tmp/...`)
+
+**Fix — move build and runtime caches onto disk-backed storage** (in `~/.profile`, shell rc, or `systemd` user environment):
+
+```bash
+mkdir -p "$HOME/.cache/go-tmp" "$HOME/.cache/node-compile-cache" "$HOME/.cache/jest"
+export GOTMPDIR="$HOME/.cache/go-tmp"
+export NODE_COMPILE_CACHE="$HOME/.cache/node-compile-cache"
+export JEST_CACHE_DIR="$HOME/.cache/jest"
+```
+
+- **Kernel / C / C++ builds:** Point out-of-tree build directories (`O=...`) to a disk-backed path (for example `O="$HOME/.cache/build/<target>"` or a repo-local ignored build dir) instead of `/tmp`.
+- **Verify:** Run `bash scripts/audit-host.sh` (or `df -Th /tmp`) to confirm `/tmp` usage stays minimal on `tmpfs` hosts.
+
+## 7. RAM Triage Checklist & Headless Browser Guardrails
+
+When a dev machine swaps or shows Linux `/proc/pressure/{memory,cpu}` PSI stalls during multi-agent runs, verify *what* holds RAM before blaming the language or harness:
+- **`/tmp` `tmpfs` usage:** Check `df -Th /tmp` first — multi-GB build caches in `tmpfs` eat RAM invisibly.
+- **Headless `BROWSER=false` guardrail:** On headless Linux servers (no `DISPLAY` or `WAYLAND_DISPLAY`), CLI OAuth flows and developer tools can silently launch GUI Chromium processes or hang waiting for a desktop browser. Export `BROWSER=false` in the host's default environment (and pass `--no-browser` on CLI login flows) to prevent leaked GUI browser trees.
 - **Headless / automated browsers:** Stale Chromium/Playwright renderer processes routinely consume 500 MB–1 GB *each*.
 - **Duplicate LSPs & watchers:** Running `tsserver`, `rust-analyzer`, `vite`, or `next dev` inside background worktrees multiplies RAM linearly with worktree count.
 - **Unbounded test workers:** Cap Jest/Vitest/Cargo test parallelism (`--maxWorkers`, `-j`) on memory-constrained hosts so parallel agents don't contend for the same cores and RAM.

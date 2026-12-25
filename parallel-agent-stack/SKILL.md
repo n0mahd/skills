@@ -17,14 +17,22 @@ Maximize parallel-agent **density** — how many concurrent agents and worktrees
 
 ## Step 1: Baseline Audit (Always First)
 
-Inspect the machine and target repo(s) before proposing changes:
+Start by running the strictly read-only host scorecard bundled with this skill:
+
+```bash
+bash scripts/audit-host.sh
+```
+
+It reports `/tmp` filesystem type (`tmpfs` vs. disk) and top space offenders, host RAM/swap/zram and Linux `/proc/pressure/{memory,cpu}` PSI stalls, GUI vs. headless browser RSS, `~/.gitconfig` `[pack]` limits, the headless `BROWSER=false` guardrail, `sccache`/`pnpm`/`bun`/`uv` cache health, stale worktrees (`~/.t3/worktrees` and `<repo>/.claude/worktrees`), and oversized `.t3-project/{instructions,memory}.md` coordinator briefs.
+
+Then complete the target-repo baseline before proposing changes:
 
 1. **Filesystem & CoW support:** Check filesystem type (`df -Th`) and test whether Copy-on-Write reflinks work (`cp --reflink=always` on Linux Btrfs/XFS, `cp -c` on macOS APFS).
-2. **Worktree & Git object disk breakdown:** Measure total worktree storage, inspect *what inside* the largest worktrees consumes space (`target/`, `node_modules/`, `.venv/`, `test-output/`, `.next/`, `build/`), and run `git count-objects -vH` on active repos to catch runaway loose-object/checkpoint bloat inside `.git/objects`.
-3. **RAM & swap attribution:** Inspect `free -h` (or `vm_stat`) and top RSS processes (`ps -eo pid,rss,comm,args --sort=-rss`). Separate agent harnesses from background RAM hogs (headless browser renderers, duplicate LSPs, unthrottled test workers, dev servers).
+2. **Worktree & Git object disk breakdown:** Measure total worktree storage (both harness-managed worktrees and `<repo>/.claude/worktrees`), inspect *what inside* the largest worktrees consumes space (`target/`, `node_modules/`, `.venv/`, `test-output/`, `.next/`, `build/`), and run `git count-objects -vH` on active repos to catch runaway loose-object/checkpoint bloat inside `.git/objects`.
+3. **RAM, `/tmp` `tmpfs` & swap attribution:** Combine `audit-host.sh` with top RSS processes (`ps -eo pid,rss,comm,args --sort=-rss`). Separate agent harnesses from background RAM hogs (RAM-backed `/tmp` build caches, leaked GUI/headless browser renderers, duplicate LSPs, unthrottled test workers, dev servers).
 4. **Repo & toolchain inventory:** Check manifests (`Cargo.toml`, `package.json`, lockfiles, `pyproject.toml`, `go.mod`), repo source size (excluding build dirs), active CI/deploy CPU architectures, and installed package managers (`pnpm`, `bun`, `uv`, `sccache`, `mold`/`wild`).
 
-**Completion criterion:** You have concrete baseline numbers for disk, CoW capability, RAM breakdown, repo source size, and current toolchain before taking action.
+**Completion criterion:** You have `scripts/audit-host.sh` output plus concrete baseline numbers for disk, CoW capability, RAM breakdown, repo source size, and current toolchain before taking action.
 
 ---
 
@@ -33,13 +41,14 @@ Inspect the machine and target repo(s) before proposing changes:
 Choose every branch that fits the user's request and load its reference file before acting:
 
 ### Branch A — Host Caches, CoW & Uncapped Worktree Hygiene
-*When worktrees are eating disk or agents re-download/recompile dependencies per checkout.*
+*When worktrees are eating disk, `/tmp` `tmpfs` is eating RAM, or agents re-download/recompile dependencies per checkout.*
 Read [references/host-and-worktrees.md](references/host-and-worktrees.md) and apply:
 1. Configure global hardlink/CoW caches (`pnpm`, `bun`, `uv`, `sccache`) with bounded cache sizes. Never share a mutable `CARGO_TARGET_DIR` across concurrent worktrees (causes stale-mtime miscompiles); use content-hashed `sccache`.
-2. Enable CoW cloning (`cp --reflink=auto` on Linux CoW filesystems / `cp -c` on APFS).
-3. Enable the harness's built-in worktree cleanup if available, and optionally deploy an **uncapped** dead-worktree + idle build-cache janitor (strictly protecting active process CWDs, recent checkouts, dirty trees, and unpushed commits). Always dry-run first.
+2. Move build/test caches off RAM-backed `/tmp` `tmpfs` (`GOTMPDIR`, `NODE_COMPILE_CACHE`, `JEST_CACHE_DIR`, and disk-backed `O=` build dirs), cap `~/.gitconfig` `[pack]` limits, and set `BROWSER=false` on headless Linux hosts to prevent CLI OAuth GUI browser leaks.
+3. Enable CoW cloning (`cp --reflink=auto` on Linux CoW filesystems / `cp -c` on APFS).
+4. Enable the harness's built-in worktree cleanup if available, audit `<repo>/.claude/worktrees` alongside harness-managed worktrees, and optionally deploy an **uncapped** dead-worktree + idle build-cache janitor (strictly protecting active process CWDs, recent checkouts, dirty trees, and unpushed commits). Always dry-run first.
 
-**Completion criterion:** Every cache tool is installed and verified, CoW works (if supported by FS), dry-run was reviewed before live cleanup, and zero active/dirty/unpushed worktrees were touched.
+**Completion criterion:** Every cache tool is installed and verified, `/tmp` `tmpfs` and headless browser guardrails are in place where applicable, CoW works (if supported by FS), dry-run was reviewed before live cleanup, and zero active/dirty/unpushed worktrees were touched.
 
 ### Branch B — In-Place Toolchain Modernization (Keep the Language)
 *When an existing repo's type-checker, linter, bundler, or linker burns too much RAM or time per agent.*
