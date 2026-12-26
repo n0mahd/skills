@@ -421,6 +421,85 @@ class CoordV2TestCase(unittest.TestCase):
         dg = json.loads(self.run_coord("digest", "--json").stdout)
         self.assertEqual(dg["brief_budget"], h_bloat["brief_budget"])
 
+    def test_08c_land_media_validation_and_surfacing(self) -> None:
+        self.run_coord("init")
+        self.run_coord("add", "--id", "T-1", "--workstream", "UI", "--title", "Polish header", "--status", "working")
+        self.run_coord("add", "--id", "T-2", "--workstream", "UI", "--title", "Polish footer", "--status", "working")
+        self.run_coord("add", "--id", "T-3", "--workstream", "API", "--title", "Backend tweak", "--status", "working")
+
+        # 1) Missing file path -> fails cleanly with non-zero exit code
+        missing_path = os.path.join(self.root, "deleted-shot.png")
+        bad_missing = self.run_coord(
+            "land", "T-1", "--author", "w1", "--media", missing_path, "--status", "ready",
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad_missing.returncode, 0)
+        self.assertIn("does not exist", bad_missing.stderr)
+
+        # 2) Empty directory -> fails cleanly with non-zero exit code
+        empty_dir = os.path.join(self.root, "empty-shots")
+        os.makedirs(empty_dir, exist_ok=True)
+        bad_empty = self.run_coord(
+            "land", "T-1", "--author", "w1", "--media", empty_dir, "--status", "ready",
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad_empty.returncode, 0)
+        self.assertIn("no image/artifact files", bad_empty.stderr)
+
+        # 3) Real PNG file (relative to --root) -> succeeds and surfaces in context & status
+        shots_dir = os.path.join(self.root, "shots")
+        os.makedirs(shots_dir, exist_ok=True)
+        png_path = os.path.join(shots_dir, "header.png")
+        with open(png_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+
+        land_file = json.loads(
+            self.run_coord(
+                "--json", "land", "T-1", "--author", "w1",
+                "--media", os.path.join("shots", "header.png"),
+                "--handoff", "Header aligned at 1280px",
+                "--status", "ready",
+            ).stdout
+        )
+        self.assertTrue(land_file["ok"])
+        self.assertEqual(land_file["media_paths"], [os.path.abspath(png_path)])
+
+        # 4) Non-empty directory containing a PNG -> succeeds
+        land_dir = json.loads(
+            self.run_coord(
+                "--json", "land", "T-2", "--author", "w2",
+                "--media", shots_dir,
+                "--status", "ready",
+            ).stdout
+        )
+        self.assertTrue(land_dir["ok"])
+        self.assertEqual(land_dir["media_paths"], [os.path.abspath(shots_dir)])
+
+        # 5) Omitting --media remains fully compatible
+        land_nomedia = json.loads(
+            self.run_coord("--json", "land", "T-3", "--author", "w3", "--status", "ready").stdout
+        )
+        self.assertTrue(land_nomedia["ok"])
+        self.assertEqual(land_nomedia["media_paths"], [])
+
+        # Verify media_paths surface in coord.py context (JSON and text)
+        ctx_json = json.loads(self.run_coord("context", "--json").stdout)
+        handoffs_by_id = {h["id"]: h for h in ctx_json["active_handoffs"]}
+        self.assertEqual(handoffs_by_id["T-1"]["media_paths"], [os.path.abspath(png_path)])
+        self.assertEqual(handoffs_by_id["T-2"]["media_paths"], [os.path.abspath(shots_dir)])
+        ctx_txt = self.run_coord("context").stdout
+        self.assertIn(os.path.abspath(png_path), ctx_txt)
+        self.assertIn(os.path.abspath(shots_dir), ctx_txt)
+
+        # Verify media_paths surface in coord.py status (JSON and text)
+        st_json = json.loads(self.run_coord("status", "--json").stdout)
+        open_by_id = {t["id"]: t for t in st_json["open_tasks"]}
+        self.assertEqual(open_by_id["T-1"]["media_paths"], [os.path.abspath(png_path)])
+        self.assertEqual(open_by_id["T-2"]["media_paths"], [os.path.abspath(shots_dir)])
+        st_txt = self.run_coord("status").stdout
+        self.assertIn(os.path.abspath(png_path), st_txt)
+        self.assertIn(os.path.abspath(shots_dir), st_txt)
+
 
 HOOKS_DIR = os.path.join(REPO_ROOT, "project-coordinator", "hooks")
 FAST_WRAPPER = os.path.join(HOOKS_DIR, "fast-wrapper.sh")

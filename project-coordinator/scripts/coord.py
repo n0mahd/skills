@@ -211,6 +211,51 @@ def parse_media_paths(raw: str) -> list[str]:
     return [p.strip() for p in raw.split(",") if p.strip()]
 
 
+def validate_media_paths(raw: str, root: str) -> tuple[list[str], str | None]:
+    """Validate that every comma-separated --media path exists as a file or non-empty artifact dir.
+
+    Relative paths resolve cleanly against cwd first, then --root.
+    Returns (resolved_paths, error_message).
+    """
+    paths = parse_media_paths(raw)
+    if not paths:
+        return ([], None)
+
+    resolved: list[str] = []
+    cwd = os.getcwd()
+    for item in paths:
+        if os.path.isabs(item):
+            candidate = item
+        else:
+            cwd_cand = os.path.join(cwd, item)
+            root_cand = os.path.join(root, item)
+            candidate = cwd_cand if os.path.exists(cwd_cand) else root_cand
+        abs_path = os.path.abspath(candidate)
+        if os.path.isfile(abs_path):
+            resolved.append(abs_path)
+            continue
+        if os.path.isdir(abs_path):
+            has_artifact = False
+            for _dirpath, _dirnames, filenames in os.walk(abs_path):
+                if any(not fn.startswith(".") for fn in filenames):
+                    has_artifact = True
+                    break
+            if not has_artifact:
+                return (
+                    [],
+                    f"--media directory contains no image/artifact files: {item!r} "
+                    "(preserve real-app screenshots on disk until independent review completes)",
+                )
+            resolved.append(abs_path)
+            continue
+        return (
+            [],
+            f"--media path does not exist: {item!r} "
+            "(preserve real-app screenshots on disk until independent review completes)",
+        )
+    return (resolved, None)
+
+
 def is_safe_http_url(url: str) -> bool:
     if not url or not url.strip():
         return False
@@ -1540,6 +1585,11 @@ def main(argv: list[str] | None = None) -> int:
             return emit({"claimed": claimed}, as_json, f"Claimed {claimed['id']} ({claimed['workstream']}): {claimed['title']}")
 
         if args.cmd == "land":
+            resolved_media, media_err = validate_media_paths(args.media, root)
+            if media_err:
+                sys.stderr.write(f"ERROR: {media_err}\n")
+                return 2
+            media_str = ",".join(resolved_media)
             now = utc_now()
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute("SELECT * FROM tasks WHERE id = ?", (args.id,)).fetchone()
@@ -1569,7 +1619,7 @@ def main(argv: list[str] | None = None) -> int:
                        deployed_at=?, completed_at=?, updated_at=? WHERE id=?""",
                     (
                         new_status, new_stage, args.branch, args.pr, args.verification,
-                        args.handoff, args.preview_url, args.media, args.choices,
+                        args.handoff, args.preview_url, media_str, args.choices,
                         deployed_at, completed_at, now, args.id,
                     ),
                 )
@@ -1582,9 +1632,10 @@ def main(argv: list[str] | None = None) -> int:
             render_board(conn, board_path)
             unblocked = find_unblocked_tasks(conn)
             return emit(
-                {"ok": True, "id": args.id, "status": new_status, "unblocked": [u["id"] for u in unblocked]},
+                {"ok": True, "id": args.id, "status": new_status, "media_paths": resolved_media, "unblocked": [u["id"] for u in unblocked]},
                 as_json,
                 f"Landed {args.id} -> {new_status} ({new_stage})"
+                + (f" | media: {', '.join(resolved_media)}" if resolved_media else "")
                 + (f" | newly unblocked: {', '.join(u['id'] for u in unblocked)}" if unblocked else ""),
             )
 
@@ -1637,13 +1688,15 @@ def main(argv: list[str] | None = None) -> int:
             notes = [dict(r) for r in conn.execute("SELECT * FROM notes WHERE id > ? ORDER BY id DESC LIMIT ?", (args.since_id, args.limit)).fetchall()]
             locks = [dict(r) for r in conn.execute("SELECT * FROM locks ORDER BY resource ASC").fetchall()]
             landed = [dict(r) for r in conn.execute("SELECT task_id, author, pr_url, commit_sha, verification, created_at FROM landed ORDER BY id DESC LIMIT 10").fetchall()]
-            active_handoffs = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, workstream, title, status, owner, handoff FROM tasks "
-                    "WHERE status IN ('working','ready','waiting') AND trim(handoff) != '' ORDER BY updated_at DESC LIMIT 10"
-                ).fetchall()
-            ]
+            active_handoffs = []
+            for r in conn.execute(
+                "SELECT id, workstream, title, status, owner, handoff, media_paths FROM tasks "
+                "WHERE status IN ('working','ready','waiting') AND (trim(handoff) != '' OR trim(media_paths) != '') "
+                "ORDER BY updated_at DESC LIMIT 10"
+            ).fetchall():
+                item = dict(r)
+                item["media_paths"] = parse_media_paths(item.get("media_paths", ""))
+                active_handoffs.append(item)
             payload = {
                 "announce": announces,
                 "notes": notes,
@@ -1661,7 +1714,12 @@ def main(argv: list[str] | None = None) -> int:
             if active_handoffs:
                 out.append("Active Handoffs:")
                 for h in active_handoffs:
-                    out.append(f"  {h['id']} [{h['workstream']}/{h['status']}]: {h['handoff']}")
+                    parts: list[str] = []
+                    if (h.get("handoff") or "").strip():
+                        parts.append(h["handoff"].strip())
+                    if h["media_paths"]:
+                        parts.append(f"Media: {', '.join(h['media_paths'])}")
+                    out.append(f"  {h['id']} [{h['workstream']}/{h['status']}]: {' | '.join(parts)}")
             if notes:
                 out.append("Sibling Notes:")
                 for n in reversed(notes):
@@ -1767,7 +1825,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             purge_expired_locks(conn)
             counts = {r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()}
-            open_tasks = [dict(r) for r in conn.execute("SELECT id, workstream, title, status, stage, owner, owned_paths, pr_url, blocked_by, release_group, verification, updated_at FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id").fetchall()]
+            open_tasks = []
+            for r in conn.execute(
+                "SELECT id, workstream, title, status, stage, owner, owned_paths, pr_url, blocked_by, release_group, verification, media_paths, updated_at "
+                "FROM tasks WHERE status IN ('waiting','working','ready','merged','queued') ORDER BY status, id"
+            ).fetchall():
+                t = dict(r)
+                t["media_paths"] = parse_media_paths(t.get("media_paths", ""))
+                open_tasks.append(t)
             unblocked = find_unblocked_tasks(conn)
             locks = [dict(r) for r in conn.execute("SELECT * FROM locks ORDER BY resource ASC").fetchall()]
             notes = [dict(r) for r in conn.execute("SELECT id, author, task_id, topic, message FROM notes ORDER BY id DESC LIMIT 5").fetchall()]
@@ -1802,7 +1867,12 @@ def main(argv: list[str] | None = None) -> int:
                 tr_summary = ", ".join(f"{tr['group']}({tr['count']})" for tr in release_trains)
                 lines.append(f"Release trains awaiting deploy: {tr_summary}")
             for t in open_tasks:
-                lines.append(f"  [{t['status']:7}] {t['id']} ({t['workstream']}): {t['title']} — {t['stage']}" + (f" (owner={t['owner']})" if t["owner"] else ""))
+                media_suffix = f" | media={', '.join(t['media_paths'])}" if t["media_paths"] else ""
+                lines.append(
+                    f"  [{t['status']:7}] {t['id']} ({t['workstream']}): {t['title']} — {t['stage']}"
+                    + (f" (owner={t['owner']})" if t["owner"] else "")
+                    + media_suffix
+                )
             if notes:
                 lines.append("Latest notes:")
                 for n in notes:

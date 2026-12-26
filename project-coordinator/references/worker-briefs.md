@@ -23,13 +23,15 @@ Copy and adapt the appropriate template when calling `delegate_task`. Replace `<
     - Mid-flight pitfall or contract seam: `coord.py note --author <worker-id> --task <task-id> --topic pitfall --message "..."`
   - **DRY check**: Search for and reuse existing helpers before creating new ones.
   - If acquiring a shared hardware/host lock: `python3 <skill-dir>/scripts/coord.py lock <resource> --owner <worker-id> --task <task-id>` (released automatically on `land` or via `unlock`).
-  - On completion, log a concise 1–3 bullet `--handoff` (plus `--preview-url`, `--media`, `--choices` when user review/visuals apply): `python3 <skill-dir>/scripts/coord.py land <task-id> --author <worker-id> --branch <branch> --pr <url> --sha <sha> --verification "..." --proof "..." --handoff "<1-3 bullets for reviewer/follow-up>" [--preview-url <url>] [--media <path>] [--choices "Approve|Revise|Park"] --status ready`.
+  - On completion, log a concise 1–3 bullet `--handoff` (plus `--preview-url`, `--media`, `--choices` when user review/visuals apply): `python3 <skill-dir>/scripts/coord.py land <task-id> --author <worker-id> --branch <branch> --pr <url> --sha <sha> --verification "..." --proof "..." --handoff "<1-3 bullets for reviewer/follow-up>" [--preview-url <url>] [--media <path[,path...]>] [--choices "Approve|Revise|Park"] --status ready`.
 
 ## Verification & Real-Target Proof
 Run and verify before reporting done:
 - <exact build/typecheck/lint/test commands from instructions.md>
 - **Repo verification skill (if present, e.g. `.agents/skills/verify/SKILL.md`):** Read and run its required proof steps for every surface you touched.
-- **No unit-test-only sign-off on user-visible changes:** If you changed UI, layout, CSS, desktop/mobile apps, overlays, or live runtime behavior, run the real target (app/browser/CLI), capture real screenshots of every affected state, and visually inspect every screenshot before reporting done. Never claim a visual or runtime bug is fixed from unit tests or mocks alone; if the target environment is unavailable, mark Status as `Blocked` or explicitly list what remains unverified.
+- **Ban mock / synthetic visual proof:** In-process unit-test offscreen renders, widget tests with mock structs, static HTML mockups, or `curl`/JSON checks **NEVER** satisfy the visual proof gate for UI, layout, CSS, desktop/mobile apps, overlays, or web changes.
+- **Real-target visual proof & preserved PNGs:** Run the **actual compiled binary / app / browser** against a real (or isolated real-scale) backend on a real or virtual compositor/display (e.g., headless Wayland/Hyprland/Xvfb on Linux, Aqua/Simulator on macOS), capture real window/compositor PNGs of every affected state, and visually inspect them. **Do NOT delete screenshots before independent review finishes** — preserve every real PNG on disk and pass the paths via `coord.py land --media <path[,path...]>`.
+- **Approval gate ≠ verification gate:** Lifting user *approval* gates (e.g., *"don't wait for my approval"*, *"finish overnight"*, *"ship when ready"*) **NEVER** lifts or weakens the visual proof gate. If a live display is asleep/unavailable and no virtual-display harness works, leave the PR in **Draft (`UNVERIFIED`)**, mark Status `Blocked` (or explicitly list the unverified gap), and report honestly.
 
 ## Compute Hygiene
 - Use disk-backed `TMPDIR`/`GOTMPDIR` (avoid filling RAM-backed `/tmp` tmpfs on large builds/tests).
@@ -100,10 +102,15 @@ Run after a batch of parallel workers finishes (or on any high-risk PR) as a fre
 
 ## Review Checklist & Constraints (Read-Only — Non-Pedantic Standing Reviewer)
 - Read-only review: do NOT edit files or push commits. Report only concrete, verified findings with exact file/line or branch references.
-- **Do NOT be pedantic**: Block a PR ONLY on correctness bugs, security/privacy issues, architectural regressions/workarounds, cross-branch helper duplication (DRY), or missing real-target proof. **Never** bounce a PR over style nitpicks, naming taste, or minor formatting preferences.
+- Run `python3 <skill-dir>/scripts/coord.py context` first to retrieve recorded handoffs and preserved `--media` screenshot paths directly.
+- **Do NOT be pedantic**: Block a PR ONLY on correctness bugs, security/privacy issues, architectural regressions/workarounds, cross-branch helper duplication (DRY), or missing/defective real-target proof. **Never** bounce a PR over style nitpicks, naming taste, or minor formatting preferences.
 1. **Correctness, security & regressions**: logic bugs, security/privacy leaks, edge cases, missing error handling, weak tests.
 2. **Architectural fit & DRY (no hacky workarounds or duplication)**: Is the feature/fix built the same clean way as sibling features, and does it reuse existing helpers rather than duplicating logic across branches?
-3. **Real-target & visual proof (BLOCKING for user-visible changes)**: Did the worker run the repo's verification skill (`$verify` if present) and actually verify the real target (screenshots visually inspected, live app/browser run, or E2E)? If a UI, layout, desktop/mobile app, overlay, or runtime PR only ran unit tests/mocks with no real executed proof, return **`Needs Fixes`** — NEVER `Ready`.
+3. **Real-target & independent visual proof (BLOCKING — No Self-Grading)**: Did the worker run the repo's verification skill (`$verify` if present) and capture real PNGs from the **actual compiled binary / app / browser** on a real or virtual compositor/display? You **MUST** independently open and visually inspect **every** preserved real-app PNG via `read_file` (or equivalent image viewer) yourself — **NEVER** trust the implementer's prose summary — and **MUST** return **`Needs Fixes`** (NEVER `Ready`) if:
+   - screenshots are missing, deleted, or unreferenced via `coord.py land --media`,
+   - screenshots came from mock/unit-test offscreen renderers, widget tests with mock structs, static HTML mockups, or `curl`/JSON checks instead of the real app binary/runtime, OR
+   - any real visual, layout, contrast, clipping, state, scroll, or UX defect is visible.
+   *(Lifted user approval gates — e.g., "don't wait for my approval", "finish overnight", "ship when ready" — NEVER lift or weaken this verification gate.)*
 4. **Cross-workstream seams, gaps & deploy readiness**: mismatched API/UI types, missing glue code, unhandled migrations, missing env/config or post-merge deploy/smoke-check wiring, requirements dropped between tasks.
 5. **Merge conflict risk**: shared files modified by multiple branches.
 6. **Rule compliance**: adherence to hard repo invariants and project instructions.
@@ -219,7 +226,7 @@ Repeat until `coord.py claim` returns `{"claimed": null}`:
 3. **Sync base & branch**: `git fetch origin && git checkout -B <branch-prefix>/<task-id> origin/<default-branch>` (respecting any `announce` base-branch shift).
 4. **Implement & verify**: Stay strictly within the claimed task's `owned_paths`, run all required verification + real-target proof, commit, push, and open a PR (do NOT call `watch_pull_request`).
 5. **Quiet-Work notes (no ACKs)**: Only post `coord.py note` for real `pitfall`, `contract`, `reuse` (new shared helper), or `friction` (slow path/CI flake) signals — never chatty ACK messages.
-6. **Land with handoff**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> land <task-id> --author <worker-id> --branch <branch> --pr <pr-url> --sha <sha> --verification "<summary>" --proof "<proof>" --handoff "<1-3 concise bullets>" --status ready`.
+6. **Land with handoff**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> land <task-id> --author <worker-id> --branch <branch> --pr <pr-url> --sha <sha> --verification "<summary>" --proof "<proof>" --handoff "<1-3 concise bullets>" [--media <path[,path...]>] --status ready` (for UI/visual changes, preserve real-app PNGs on disk until independent review finishes — never mock/unit-test offscreen renders).
    - If blocked on a product decision or off-limits conflict, run `coord.py update <task-id> --status waiting --stage "needs decision" --details "<why>" --choices "Approve|Revise|Park"`, post a `note`, and move on to the next claimable subtask.
 - **Required Final Report (under 25 lines)**: list every `<task-id>` landed (branch, PR URL, verification summary), any `<task-id>` moved to `waiting`, and key notes posted to the blackboard.
 

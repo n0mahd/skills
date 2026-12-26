@@ -376,7 +376,8 @@ def build_cadence_refresh(next_turn: int, goal: str, style: str) -> str:
         f"{vl}"
         "- Ledger & Quiet-Work: use `coord.py`, keep `Merged != Done`, sync Tasks UI (`coord.py tasks-ui`, release-train rollups), require `--handoff` on `land` (no-ACK notes), and use `coord.py inbox` for decisions.\n"
         "- Rhythm & Looper: honor on-demand `\"update digest\"` in the 3-block format (Moved / #1 Slowdown & Fix / Needs Your Tap) and check `coord.py digest --only-if-active` for 2h Meta zoom-outs and Automated Looper triggers when friction accumulates.\n"
-        "- Stay lean & safe: delegate code edits, large reads, builds/tests, and CI SSH debugging; `task_cancel` superseded tasks before replacing on shared hardware."
+        "- Stay lean & safe: delegate code edits, large reads, builds/tests, and CI SSH debugging; `task_cancel` superseded tasks before replacing on shared hardware.\n"
+        "- Visual proof gate: require preserved real-app PNGs (`coord.py land --media`) independently inspected by a Reviewer — never mock/unit-test renders, even when user approval gates are lifted."
     )
 
 
