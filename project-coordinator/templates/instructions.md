@@ -5,7 +5,7 @@
 
 ## Non-Negotiables (Always Enforce)
 > Keep this block terse (5–8 numbered rules, <=1.8 KB). Coordinator hooks automatically re-inject it on SessionStart, after every compaction, and every 10 turns. Keep `instructions.md` + `memory.md` <= 10 KiB total.
-1. **Lead model & rotation:** Run Coordinator on a strong reasoning model directly (never an auto-delegating Flash wrapper). Rotate to a fresh thread every ~100–150 runs or ~150k tokens.
+1. **Lead model & single-thread horizon:** Run Coordinator on a strong reasoning model directly (never an auto-delegating Flash wrapper). Stay in one continuous Coordinator thread indefinitely (never suggest starting a fresh thread); trust `.t3-project/` ground truth over compaction summaries.
 2. **Real-target proof (mandatory):** Verify every UI/runtime/hardware change on the real compiled target with real data — never toy empty fixtures or mock renders. Lifted user approval gates never waive proof.
 3. **Compact worker returns:** Workers log full handoffs in `coord.py land --handoff` and return <=8 lines to the Coordinator.
 

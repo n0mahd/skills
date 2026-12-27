@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Project Coordinator SessionStart guard (SQLite-first, Markdown fallback).
 
-Injects a compact live `.t3-project/coord.db` (or `board.md`) snapshot + 7 Coordinator invariants on startup/resume.
-Supports Claude Code, Codex, and Antigravity SessionStart contracts.
+Injects a compact live `.t3-project/coord.db` (or `board.md`) horizon snapshot
+(North Star, Workstreams, open tasks, verbatim `## Non-Negotiables`, and Coordinator invariants)
+on startup/resume. Supports Claude Code, Codex, and Antigravity SessionStart contracts.
 """
 import json
 import os
@@ -37,22 +38,62 @@ def find_t3dir(paths: list[str]) -> str | None:
     return None
 
 
-def read_reporting_style(t3dir: str) -> str:
+def _trim(text: str, limit: int) -> str:
+    s = " ".join((text or "").split())
+    return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
+
+
+def read_brief_meta(t3dir: str) -> tuple[str, str, str, str]:
     inst = os.path.join(t3dir, "instructions.md")
-    if not os.path.isfile(inst):
-        return "pm-plain-english"
+    mem = os.path.join(t3dir, "memory.md")
+    bloat = ""
     try:
-        m = re.search(r"reporting\s+style[^:\n]*:\s*`?([a-z0-9_-]+)`?", open(inst, "r", encoding="utf-8", errors="replace").read(), re.IGNORECASE)
-        return "technical-concise" if (m and "technical" in m.group(1).lower()) else "pm-plain-english"
+        ib = os.path.getsize(inst) if os.path.isfile(inst) else 0
+        mb = os.path.getsize(mem) if os.path.isfile(mem) else 0
+        if ib + mb > 10 * 1024:
+            bloat = f"Brief bloat warning: instructions.md ({ib} B) + memory.md ({mb} B) > 10 KiB — prune stale history into archive.md."
     except OSError:
-        return "pm-plain-english"
+        pass
+    if not os.path.isfile(inst):
+        return ("", "pm-plain-english", "", bloat)
+    try:
+        text = open(inst, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ("", "pm-plain-english", "", bloat)
+    goal, in_goal = "", False
+    in_nn = False
+    lines = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("## "):
+            low = s.lower()
+            in_goal = low.startswith("## goal")
+            in_nn = low.startswith("## non-negotiable")
+            continue
+        if in_goal and not goal and s and not s.startswith("<"):
+            goal = s[:220]
+        if in_nn and s:
+            lines.append(s)
+    nn = "\n".join(lines)
+    if len(nn) > 1800:
+        nn = nn[:1797].rstrip() + "..."
+    m = re.search(r"reporting\s+style[^:\n]*:\s*`?([a-z0-9_-]+)`?", text, re.IGNORECASE)
+    style = "technical-concise" if (m and "technical" in m.group(1).lower()) else "pm-plain-english"
+    return (goal, style, nn, bloat)
 
 
-def summarize(t3dir: str) -> tuple[bool, str]:
+def summarize(t3dir: str) -> tuple[bool, str, str]:
     db = os.path.join(t3dir, "coord.db")
     if os.path.isfile(db):
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+            ws_rows = conn.execute("SELECT name, next_milestone FROM workstreams ORDER BY name").fetchall()
+            ws_lines = [
+                f"  - {_trim(n, 40)}" + (f" (Next: {_trim(nxt, 70)})" if (nxt or "").strip() else "")
+                for n, nxt in ws_rows[:8]
+            ]
+            ws_block = ("Workstreams:\n" + "\n".join(ws_lines)) if ws_lines else ""
+
             groups: dict[str, list[str]] = {}
             merged_trains: set[str] = set()
             merged_count = 0
@@ -97,12 +138,12 @@ def summarize(t3dir: str) -> tuple[bool, str]:
                 parts.append(f"Friction signals: {friction}")
             if notes:
                 parts.append(f"Blackboard notes: {notes}")
-            return (True, " | ".join(parts) if parts else "No open tasks in coord.db.")
+            return (True, " | ".join(parts) if parts else "No open tasks in coord.db.", ws_block)
         except Exception:
             pass
     bp = os.path.join(t3dir, "board.md")
     if not os.path.isfile(bp):
-        return (False, "No open tasks.")
+        return (False, "No open tasks.", "")
     mapping = [("## waiting", "Waiting on You"), ("## working", "Working"), ("## ready", "Ready for Review"), ("## merged", "Merged (Awaiting Deploy)"), ("## queued", "Queued")]
     counts: dict[str, list[str]] = {lbl: [] for _, lbl in mapping}
     sec, hdr = None, False
@@ -125,39 +166,7 @@ def summarize(t3dir: str) -> tuple[bool, str]:
         if tid and tid.lower() not in ("-", "—", "none", "n/a") and not tid.startswith("<"):
             counts[sec].append(tid)
     parts = [f"{k}: {', '.join(v)}" for k, v in counts.items() if v]
-    return (False, " | ".join(parts) if parts else "No open tasks recorded in board.md.")
-
-
-def read_non_negotiables_and_bloat(t3dir: str) -> tuple[str, str]:
-    inst = os.path.join(t3dir, "instructions.md")
-    mem = os.path.join(t3dir, "memory.md")
-    bloat = ""
-    try:
-        ib = os.path.getsize(inst) if os.path.isfile(inst) else 0
-        mb = os.path.getsize(mem) if os.path.isfile(mem) else 0
-        if ib + mb > 10 * 1024:
-            bloat = f"Brief bloat warning: instructions.md ({ib} B) + memory.md ({mb} B) > 10 KiB — prune stale history into archive.md."
-    except OSError:
-        pass
-    if not os.path.isfile(inst):
-        return ("", bloat)
-    try:
-        text = open(inst, "r", encoding="utf-8", errors="replace").read()
-    except OSError:
-        return ("", bloat)
-    in_nn = False
-    lines = []
-    for raw in text.splitlines():
-        s = raw.strip()
-        if s.startswith("## "):
-            in_nn = s.lower().startswith("## non-negotiable")
-            continue
-        if in_nn and s:
-            lines.append(s)
-    nn = "\n".join(lines)
-    if len(nn) > 1800:
-        nn = nn[:1797].rstrip() + "..."
-    return (nn, bloat)
+    return (False, " | ".join(parts) if parts else "No open tasks recorded in board.md.", "")
 
 
 def main() -> int:
@@ -173,8 +182,8 @@ def main() -> int:
     if not t3dir:
         return allow(is_ag)
 
-    has_db, summary = summarize(t3dir)
-    style = read_reporting_style(t3dir)
+    has_db, summary, ws_block = summarize(t3dir)
+    goal, style, non_neg, bloat_warn = read_brief_meta(t3dir)
     voice = (
         "5. Reporting style (`technical-concise`): concise mobile-scannable subsystem/hardware facts; no raw internal IDs, 40-char SHAs, or log dumps."
         if style == "technical-concise" else
@@ -185,14 +194,16 @@ def main() -> int:
         if has_db else
         "1. Re-read `.t3-project/instructions.md`, `memory.md`, and `board.md`, and re-sync plain-English native Tasks UI."
     )
-    non_neg, bloat_warn = read_non_negotiables_and_bloat(t3dir)
+    gl_block = f"North Star: {goal}\n" if goal else ""
+    ws_out = f"{ws_block}\n" if ws_block else ""
     nn_block = f"Project Non-Negotiables:\n{non_neg}\n" if non_neg else ""
     bw_block = f"{bloat_warn}\n" if bloat_warn else ""
     msg = (
         "[Project Coordinator Drift Guard — `.t3-project/` detected]\n"
+        f"{gl_block}"
         f"Current snapshot: {summary}\n"
-        f"{nn_block}{bw_block}"
-        "If this thread is running as a Project Coordinator:\n"
+        f"{ws_out}{nn_block}{bw_block}"
+        "If this thread is running as a Project Coordinator (single-thread long-horizon mode — never suggest starting a fresh thread):\n"
         f"{first}\n"
         "2. Atomic ledger & Quiet-Work blackboard: record every ask before dispatch (`coord.py add`), use `--handoff` on `land`, and keep `note` strictly for `pitfall`/`contract`/`reuse`/`friction` (no ACKs).\n"
         "3. Stay lean: delegate code edits, >25 KB reads, builds/tests, and CI SSH debugging.\n"

@@ -5,21 +5,18 @@ Scoped strictly to verified Project Coordinator sessions (never nags shared or b
 Checks:
   1. Native Tasks UI synced after any `coord.py` or `board.md` mutation (suggests `coord.py tasks-ui`).
   2. Unblocked queued tasks left idle in `coord.db`.
-  3. Idle + busy-thread Context-Health nudges with the Antigravity anti-duplicate rule.
 
+Single-thread long-horizon mode: never emits thread-rotation or `/compact` popups.
 Supports Claude Code, Codex, and Antigravity Stop contracts.
 """
-import hashlib
 import json
 import os
 import re
 import sqlite3
 import sys
-import tempfile
 
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 256 * 1024
-DEFAULT_TRANSCRIPT_WARN_BYTES = 4 * 1024 * 1024
 
 TASK_TOOLS = {"TaskCreate", "TaskUpdate", "TodoWrite", "update_plan", "update_steps", "todowrite"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "edit_file", "write_file", "apply_patch"}
@@ -40,8 +37,6 @@ UNDEPLOYED_RE = re.compile(
     r"|\bnot\s+(?:yet\s+)?deployed\b|\bundeployed\b|\bafter\s+merge\b)",
     re.IGNORECASE,
 )
-IDLE_TOKENS, IDLE_TURNS = (180_000, 320_000, 500_000), (120, 200, 320)
-BUSY_TOKENS, BUSY_TURNS = (250_000, 400_000, 600_000), (160, 260, 400)
 
 
 def allow(is_ag: bool) -> int:
@@ -112,19 +107,6 @@ def tool_calls_of(e: dict) -> list[tuple[str, object]]:
     return out
 
 
-def tokens_of(e: dict) -> int:
-    t = e.get("type")
-    if t == "PLANNER_RESPONSE":
-        i, c = e.get("input_tokens") or 0, e.get("cache_read_tokens") or 0
-        if isinstance(i, int) and isinstance(c, int):
-            return max(i, i + c) if c and i < c else i + c
-    if t == "assistant":
-        u = (e.get("message") or {}).get("usage") or {}
-        if isinstance(u, dict):
-            return int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
-    return 0
-
-
 def mutated(name: str, raw) -> bool:
     inp = parse_input(raw)
     if name in EDIT_TOOLS:
@@ -168,127 +150,11 @@ def read_head_tail_lines(
         return (head_lines, tail_lines)
 
 
-def get_transcript_warn_bytes() -> int:
-    raw = os.environ.get("COORD_TRANSCRIPT_WARN_BYTES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_TRANSCRIPT_WARN_BYTES
-
-
-def turn_cache_path(transcript_path: str) -> str:
-    key = hashlib.sha256(os.path.realpath(transcript_path).encode("utf-8")).hexdigest()[:16]
-    return os.path.join(tempfile.gettempdir(), f"coord-turn-cache-{key}.json")
-
-
-def _is_user_turn_bytes(raw_line: bytes) -> bool:
-    if (
-        b'"USER_INPUT"' not in raw_line
-        and b'"type":"user"' not in raw_line
-        and b'"type": "user"' not in raw_line
-        and b'"role":"user"' not in raw_line
-        and b'"role": "user"' not in raw_line
-    ):
-        return False
-    try:
-        e = json.loads(raw_line.decode("utf-8", errors="replace"))
-    except Exception:
-        return False
-    return isinstance(e, dict) and is_user_turn(e)
-
-
-def _boundary_fingerprint(f, offset: int) -> str:
-    if offset <= 0:
-        return ""
-    h = hashlib.sha256()
-    f.seek(0)
-    h.update(f.read(min(64, offset)))
-    tail_start = max(0, offset - 64)
-    f.seek(tail_start)
-    h.update(f.read(offset - tail_start))
-    return h.hexdigest()[:16]
-
-
-def count_user_turns_cached(transcript_path: str) -> int:
-    try:
-        st = os.stat(transcript_path)
-    except OSError:
-        return 0
-    inode, size = st.st_ino, st.st_size
-    cpath = turn_cache_path(transcript_path)
-
-    cached_offset = 0
-    cached_turns = 0
-    cached_fp = ""
-    cache_candidate = False
-    if os.path.isfile(cpath):
-        try:
-            with open(cpath, "r", encoding="utf-8") as cf:
-                c = json.load(cf)
-            if (
-                isinstance(c, dict)
-                and c.get("inode") == inode
-                and isinstance(c.get("byte_offset"), int)
-                and isinstance(c.get("turns"), int)
-                and isinstance(c.get("boundary_fp"), str)
-                and 0 <= c["byte_offset"] <= size
-            ):
-                cached_offset = c["byte_offset"]
-                cached_turns = c["turns"]
-                cached_fp = c["boundary_fp"]
-                cache_candidate = True
-        except Exception:
-            pass
-
-    persisted_offset = 0
-    persisted_turns = 0
-    trailing_turns = 0
-    new_fp = ""
-    try:
-        with open(transcript_path, "rb") as f:
-            if cache_candidate and _boundary_fingerprint(f, cached_offset) == cached_fp:
-                if cached_offset == size:
-                    return cached_turns
-                persisted_offset = cached_offset
-                persisted_turns = cached_turns
-            f.seek(persisted_offset)
-            for raw_line in f:
-                is_turn = _is_user_turn_bytes(raw_line)
-                if raw_line.endswith(b"\n"):
-                    persisted_offset += len(raw_line)
-                    if is_turn:
-                        persisted_turns += 1
-                else:
-                    if is_turn:
-                        trailing_turns += 1
-            new_fp = _boundary_fingerprint(f, persisted_offset)
-    except OSError:
-        return persisted_turns
-
-    try:
-        tmp = f"{cpath}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as wf:
-            json.dump(
-                {"inode": inode, "byte_offset": persisted_offset, "turns": persisted_turns, "boundary_fp": new_fp},
-                wf,
-            )
-        os.replace(tmp, cpath)
-    except OSError:
-        pass
-
-    return persisted_turns + trailing_turns
-
-
 def inspect_transcript(transcript_path: str) -> dict:
-    res = {"active_session": False, "mutated": False, "synced_after": True, "latest_tokens": 0, "user_turns": 0, "transcript_bytes": 0}
+    res = {"active_session": False, "mutated": False, "synced_after": True}
     if not transcript_path or not os.path.isfile(transcript_path):
         return res
     try:
-        res["transcript_bytes"] = os.path.getsize(transcript_path)
         head_lines, tail_lines = read_head_tail_lines(transcript_path)
     except OSError:
         return res
@@ -340,8 +206,6 @@ def inspect_transcript(transcript_path: str) -> dict:
     if not is_active:
         return res
 
-    res["user_turns"] = count_user_turns_cached(transcript_path)
-
     last_mut, last_task, step = -1, -1, 0
     for line in tail_lines[-400:]:
         line = line.strip()
@@ -353,9 +217,6 @@ def inspect_transcript(transcript_path: str) -> dict:
             continue
         if not isinstance(e, dict):
             continue
-        toks = tokens_of(e)
-        if toks > 0:
-            res["latest_tokens"] = toks
         if is_user_turn(e):
             last_mut, last_task = -1, -1
             continue
@@ -372,51 +233,6 @@ def inspect_transcript(transcript_path: str) -> dict:
     res["mutated"] = last_mut != -1
     res["synced_after"] = last_task >= last_mut
     return res
-
-
-def check_context_health(t3dir: str, transcript_path: str, is_busy: bool, info: dict) -> str | None:
-    toks, turns = info["latest_tokens"], info["user_turns"]
-    size_bytes = int(info.get("transcript_bytes") or 0)
-    warn_bytes = get_transcript_warn_bytes()
-    urgent_bytes = warn_bytes * 2
-    sb = 2 if size_bytes >= urgent_bytes else (1 if size_bytes >= warn_bytes else 0)
-    tb = max((t for t in (BUSY_TOKENS if is_busy else IDLE_TOKENS) if toks >= t), default=0)
-    ub = max((t for t in (BUSY_TURNS if is_busy else IDLE_TURNS) if turns >= t), default=0)
-    if not tb and not ub and not sb:
-        return None
-    sp = os.path.join(t3dir, ".hook-state.json")
-    st = {}
-    if os.path.isfile(sp):
-        try:
-            st = json.load(open(sp, "r", encoding="utf-8"))
-        except Exception:
-            st = {}
-    key = hashlib.sha256((transcript_path or t3dir).encode("utf-8")).hexdigest()[:12]
-    tag = f"tok:{tb}:turn:{ub}:sz:{sb}"
-    nudged = st.get("context_nudged") if isinstance(st.get("context_nudged"), dict) else {}
-    if nudged.get(key) == tag:
-        return None
-    nudged[key] = tag
-    st["context_nudged"] = nudged
-    try:
-        json.dump(st, open(sp, "w", encoding="utf-8"), indent=2)
-    except OSError:
-        pass
-    timing = "next idle moment" if is_busy else "now"
-    if sb == 2:
-        size_mib = size_bytes / (1024 * 1024)
-        return (
-            f"URGENT context-rotation prompt (transcript {size_mib:.1f} MiB): post a single 1-line note "
-            "(DO NOT repeat your prior reply) advising rotating to a fresh Coordinator thread or running `/compact` now."
-        )
-    if sb == 1:
-        size_mib = size_bytes / (1024 * 1024)
-        return (
-            f"Context-rotation warning (transcript {size_mib:.1f} MiB): post a single 1-line note "
-            f"(DO NOT repeat your prior reply) suggesting `/compact` or rotating to a fresh Coordinator thread at the {timing}."
-        )
-    metric = f"~{toks // 1000}k tokens" if tb else f"{turns} turns"
-    return f"Context-health checkpoint ({metric}): post a single 1-line note (DO NOT repeat your prior reply) suggesting `/compact` or rotating to a fresh Coordinator thread at the {timing}."
 
 
 def main() -> int:
@@ -443,12 +259,10 @@ def main() -> int:
         return allow(is_ag)
 
     problems = []
-    is_busy = False
     db = os.path.join(t3dir, "coord.db")
     if os.path.isfile(db):
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
-            is_busy = bool(conn.execute("SELECT 1 FROM tasks WHERE status = 'working' LIMIT 1").fetchone())
             exited = {r[0].upper() for r in conn.execute("SELECT id FROM tasks WHERE status IN ('done','canceled')").fetchall()}
             queued = conn.execute("SELECT id, title, blocked_by FROM tasks WHERE status = 'queued' AND blocked_by != ''").fetchall()
             conn.close()
@@ -469,7 +283,7 @@ def main() -> int:
                 line = raw.strip()
                 if line.startswith("## "):
                     low = line.lower()
-                    sec = "working" if low.startswith("## working") else ("done" if low.startswith("## done") else None)
+                    sec = "done" if low.startswith("## done") else None
                     hdr = False
                     continue
                 if sec is None or not line.startswith("|"):
@@ -481,11 +295,7 @@ def main() -> int:
                 if all(set(c) <= set(":- ") for c in cells):
                     continue
                 tid = cells[0].strip("*`~_ ")
-                if not tid or tid.lower() in ("-", "—", "none", "n/a") or tid.startswith("<"):
-                    continue
-                if sec == "working":
-                    is_busy = True
-                elif sec == "done":
+                if not tid or tid.lower() not in ("-", "—", "none", "n/a") and not tid.startswith("<"):
                     m = UNDEPLOYED_RE.search(" | ".join(cells))
                     if m:
                         done_issues.append(f"Done row `{tid}` has undeployed qualifier `{m.group(0)}`.")
@@ -494,11 +304,6 @@ def main() -> int:
                 problems.append("You updated `.t3-project/board.md` without syncing the native Tasks UI afterward (plain English).")
             if done_issues:
                 problems.append("Merged != Done violation: " + " ".join(done_issues))
-
-    if not problems:
-        nudge = check_context_health(t3dir, tr, is_busy, info)
-        if nudge:
-            problems.append(nudge)
 
     if problems:
         if is_ag:

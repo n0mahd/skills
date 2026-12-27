@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""Project Coordinator UserPromptSubmit / PreInvocation cadence refresh & on-demand digest trigger.
+"""Project Coordinator UserPromptSubmit / PreInvocation horizon refresh & on-demand digest trigger.
 
 Supports Claude Code (`UserPromptSubmit`), Codex (`BeforeAgent`), and Antigravity (`PreInvocation`, `invocationNum == 0`).
+Designed for single-thread ultra-long-horizon operation (1,000+ turns across hundreds of compactions):
+  - Never nags the user to start a fresh thread or rotate threads.
+  - On EVERY compaction: performs a lossless disk-sourced Ground-Truth Reset (North Star,
+    verbatim `## Non-Negotiables`, `.t3-project/memory.md`, live `coord.db` Workstreams,
+    Open Backlog, active locks, recent `pitfall`/`contract` notes, and recent landings)
+    to eliminate telephone-game summary decay across repeated compactions.
+  - Every 10 turns: injects a compact Periodic Horizon Refresh (North Star, verbatim
+    `## Non-Negotiables`, Workstreams & Open Backlog, brief-bloat warning).
 """
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 
 REFRESH_INTERVAL = 10
 BRIEF_WARN_BYTES = 10 * 1024
 NON_NEGOTIABLES_MAX_CHARS = 1800
+MEMORY_RESET_MAX_CHARS = 3200
+HORIZON_MAX_CHARS = 1800
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 256 * 1024
-DEFAULT_TRANSCRIPT_WARN_BYTES = 4 * 1024 * 1024
 MARKERS = ("project-coordinator", ".t3-project/board.md", ".t3-project/instructions.md", "coord.py")
 UPDATE_DIGEST_RE = re.compile(r"\b(?:update\s+digest|digest\s+update)\b", re.IGNORECASE)
 BARE_UPDATE_DIGEST_RE = re.compile(
@@ -107,18 +117,6 @@ def read_head_tail_lines(
         return (head_lines, tail_lines)
 
 
-def get_transcript_warn_bytes() -> int:
-    raw = os.environ.get("COORD_TRANSCRIPT_WARN_BYTES", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_TRANSCRIPT_WARN_BYTES
-
-
 def turn_cache_path(transcript_path: str) -> str:
     key = hashlib.sha256(os.path.realpath(transcript_path).encode("utf-8")).hexdigest()[:16]
     return os.path.join(tempfile.gettempdir(), f"coord-turn-cache-{key}.json")
@@ -126,24 +124,32 @@ def turn_cache_path(transcript_path: str) -> str:
 
 def _is_compaction_bytes(raw_line: bytes) -> bool:
     if (
-        b"CONTEXT_SUMMARY" not in raw_line
+        b'"CHECKPOINT"' not in raw_line
         and b'"COMPACTION"' not in raw_line
-        and b'"CHECKPOINT"' not in raw_line
+        and b'"CONTEXT_SUMMARY"' not in raw_line
+        and b'"SUMMARY"' not in raw_line
+        and b'"summary"' not in raw_line
         and b'"compact_boundary"' not in raw_line
+        and b'"context_compacted"' not in raw_line
+        and b'"compacted"' not in raw_line
     ):
         return False
     try:
         e = json.loads(raw_line.decode("utf-8", errors="replace"))
     except Exception:
-        return True
+        return False
     if not isinstance(e, dict):
         return False
     t = str(e.get("type") or "").upper()
-    if t in ("COMPACTION", "CHECKPOINT", "CONTEXT_SUMMARY", "SUMMARY"):
+    if t in ("CHECKPOINT", "COMPACTION", "CONTEXT_SUMMARY", "SUMMARY", "COMPACTED"):
         return True
     if str(e.get("subtype") or "").lower() == "compact_boundary":
         return True
-    return b"CONTEXT_SUMMARY" in raw_line and t != "USER_INPUT"
+    if t == "EVENT_MSG":
+        p = e.get("payload")
+        if isinstance(p, dict) and str(p.get("type") or "").lower() in ("context_compacted", "compacted"):
+            return True
+    return False
 
 
 def _is_user_turn_bytes(raw_line: bytes) -> bool:
@@ -227,8 +233,7 @@ def count_user_turns_cached(transcript_path: str) -> tuple[int, bool]:
     trailing_turns = 0
     trailing_compactions = 0
     used_cache = False
-    tail_compaction_recent = False
-    recent_flags: list[bool] = []
+    compaction_since_prev_turn = False
     new_fp = ""
     try:
         with open(transcript_path, "rb") as f:
@@ -240,12 +245,17 @@ def count_user_turns_cached(transcript_path: str) -> tuple[int, bool]:
                 persisted_compactions = cached_compactions
                 used_cache = True
             f.seek(persisted_offset)
+            # Track whether a compaction occurred during the last completed turn (for cold scans).
+            compaction_in_current_turn = False
+            compaction_in_prev_turn = False
             for raw_line in f:
                 is_turn = _is_user_turn_bytes(raw_line)
                 is_comp = _is_compaction_bytes(raw_line)
-                recent_flags.append(is_comp)
-                if len(recent_flags) > 4:
-                    recent_flags.pop(0)
+                if is_turn:
+                    compaction_in_prev_turn = compaction_in_current_turn
+                    compaction_in_current_turn = False
+                if is_comp:
+                    compaction_in_current_turn = True
                 if raw_line.endswith(b"\n"):
                     persisted_offset += len(raw_line)
                     if is_turn:
@@ -258,7 +268,7 @@ def count_user_turns_cached(transcript_path: str) -> tuple[int, bool]:
                     if is_comp:
                         trailing_compactions += 1
             new_fp = _boundary_fingerprint(f, persisted_offset)
-            tail_compaction_recent = any(recent_flags)
+            compaction_since_prev_turn = compaction_in_current_turn or compaction_in_prev_turn
     except OSError:
         return (persisted_turns, False)
 
@@ -280,48 +290,26 @@ def count_user_turns_cached(transcript_path: str) -> tuple[int, bool]:
         pass
 
     total_compactions = persisted_compactions + trailing_compactions
-    compacted_since = (total_compactions > cached_compactions) if used_cache else tail_compaction_recent
+    compacted_since = (total_compactions > cached_compactions) if used_cache else compaction_since_prev_turn
     return (persisted_turns + trailing_turns, compacted_since)
 
 
-def build_rotation_nudge(size_bytes: int) -> str:
-    warn_bytes = get_transcript_warn_bytes()
-    urgent_bytes = warn_bytes * 2
-    if size_bytes < warn_bytes:
-        return ""
-    size_mib = size_bytes / (1024 * 1024)
-    if size_bytes >= urgent_bytes:
-        urgent_mib = urgent_bytes / (1024 * 1024)
-        return (
-            f"[Coordinator URGENT Context-Rotation Prompt — transcript {size_mib:.1f} MiB >= {urgent_mib:.1f} MiB]\n"
-            "Transcript is oversized; rotate to a fresh Coordinator thread (or `/compact`) now — "
-            "all durable state is safely persisted in `.t3-project/coord.db`."
-        )
-    warn_mib = warn_bytes / (1024 * 1024)
-    return (
-        f"[Coordinator Context-Rotation Warning — transcript {size_mib:.1f} MiB >= {warn_mib:.1f} MiB]\n"
-        "Context is growing large; consider running `/compact` or rotating to a fresh Coordinator thread "
-        "at the next idle pause to avoid expensive uncached re-prefills."
-    )
-
-
-def inspect_session(transcript_path: str) -> tuple[bool, int, list[str], int, bool]:
+def inspect_session(transcript_path: str) -> tuple[bool, int, list[str], bool]:
     if not transcript_path or not os.path.isfile(transcript_path):
-        return (False, 0, [], 0, False)
+        return (False, 0, [], False)
     try:
-        size_bytes = os.path.getsize(transcript_path)
         head_lines, tail_lines = read_head_tail_lines(transcript_path)
     except OSError:
-        return (False, 0, [], 0, False)
+        return (False, 0, [], False)
     if head_lines is tail_lines:
         sample_lines = head_lines[:60] + (head_lines[-120:] if len(head_lines) > 60 else [])
     else:
         sample_lines = head_lines[:60] + tail_lines[-120:]
     sample = "\n".join(sample_lines).lower()
     if not any(m in sample for m in MARKERS):
-        return (False, 0, tail_lines, size_bytes, False)
+        return (False, 0, tail_lines, False)
     turns, compacted = count_user_turns_cached(transcript_path)
-    return (True, turns, tail_lines, size_bytes, compacted)
+    return (True, turns, tail_lines, compacted)
 
 
 def extract_user_prompt(data: dict, transcript_lines: list[str]) -> str:
@@ -368,7 +356,7 @@ def clean_user_prompt(raw: str) -> str:
     return cleaned.strip()
 
 
-def extract_project_brief(repo_root: str) -> tuple[str, str, str, str]:
+def extract_project_brief(repo_root: str, include_memory: bool = False) -> tuple[str, str, str, str, str]:
     t3dir = os.path.join(repo_root, ".t3-project")
     inst = os.path.join(t3dir, "instructions.md")
     mem = os.path.join(t3dir, "memory.md")
@@ -383,12 +371,24 @@ def extract_project_brief(repo_root: str) -> tuple[str, str, str, str]:
             )
     except OSError:
         pass
+
+    memory_text = ""
+    if include_memory and os.path.isfile(mem):
+        try:
+            raw_mem = open(mem, "r", encoding="utf-8", errors="replace").read().strip()
+            if len(raw_mem) > MEMORY_RESET_MAX_CHARS:
+                memory_text = raw_mem[: MEMORY_RESET_MAX_CHARS - 3].rstrip() + "..."
+            else:
+                memory_text = raw_mem
+        except OSError:
+            pass
+
     if not os.path.isfile(inst):
-        return ("", "pm-plain-english", "", bloat_warn)
+        return ("", "pm-plain-english", "", memory_text, bloat_warn)
     try:
         text = open(inst, "r", encoding="utf-8", errors="replace").read()
     except OSError:
-        return ("", "pm-plain-english", "", bloat_warn)
+        return ("", "pm-plain-english", "", memory_text, bloat_warn)
     goal, in_goal = "", False
     in_nonneg = False
     nonneg_lines: list[str] = []
@@ -408,7 +408,134 @@ def extract_project_brief(repo_root: str) -> tuple[str, str, str, str]:
         nonneg = nonneg[: NON_NEGOTIABLES_MAX_CHARS - 3].rstrip() + "..."
     m = re.search(r"reporting\s+style[^:\n]*:\s*`?([a-z0-9_-]+)`?", text, re.IGNORECASE)
     style = "technical-concise" if (m and "technical" in m.group(1).lower()) else "pm-plain-english"
-    return (goal, style, nonneg, bloat_warn)
+    return (goal, style, nonneg, memory_text, bloat_warn)
+
+
+def _trim(text: str, limit: int) -> str:
+    s = " ".join((text or "").split())
+    return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
+
+
+def extract_horizon_snapshot(repo_root: str, include_deep_reset: bool = False) -> str:
+    t3dir = os.path.join(repo_root, ".t3-project")
+    db = os.path.join(t3dir, "coord.db")
+    if os.path.isfile(db):
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+            lines: list[str] = []
+            ws_rows = conn.execute(
+                "SELECT name, goal, next_milestone FROM workstreams ORDER BY name"
+            ).fetchall()
+            if ws_rows:
+                lines.append("Workstreams:")
+                for name, ws_goal, nxt in ws_rows[:8]:
+                    parts = [_trim(ws_goal, 70)] if (ws_goal or "").strip() else []
+                    if (nxt or "").strip():
+                        parts.append(f"Next: {_trim(nxt, 70)}")
+                    suffix = f" — {' | '.join(parts)}" if parts else ""
+                    lines.append(f"  - {_trim(name, 40)}{suffix}")
+
+            task_rows = conn.execute(
+                "SELECT id, status, workstream, title, blocked_by FROM tasks "
+                "WHERE status IN ('waiting','working','ready','merged','queued') "
+                "ORDER BY CASE status WHEN 'waiting' THEN 1 WHEN 'working' THEN 2 WHEN 'ready' THEN 3 WHEN 'merged' THEN 4 ELSE 5 END, updated_at DESC"
+            ).fetchall()
+            if task_rows:
+                counts: dict[str, int] = {}
+                for _, st, _, _, _ in task_rows:
+                    counts[st] = counts.get(st, 0) + 1
+                summary = ", ".join(f"{st}:{counts[st]}" for st in ("waiting", "working", "ready", "merged", "queued") if st in counts)
+                lines.append(f"Open Backlog ({summary}):")
+                for tid, st, ws, title, blk in task_rows[:18]:
+                    btxt = f" [blocked_by={_trim(blk, 30)}]" if st == "queued" and (blk or "").strip() else ""
+                    lines.append(f"  - [{st}] {tid} ({_trim(ws, 24)}): {_trim(title, 75)}{btxt}")
+                if len(task_rows) > 18:
+                    lines.append(f"  - (+{len(task_rows) - 18} more open tasks; run `coord.py status`)")
+            else:
+                lines.append("Open Backlog: none (all recorded tasks complete).")
+
+            locks = conn.execute(
+                "SELECT resource, owner FROM locks WHERE expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now') ORDER BY resource"
+            ).fetchall()
+            if locks:
+                lines.append("Active Locks: " + ", ".join(f"{r} ({o})" for r, o in locks[:6]))
+
+            if include_deep_reset:
+                ann = conn.execute("SELECT scope, message FROM announce ORDER BY id DESC LIMIT 3").fetchall()
+                if ann:
+                    lines.append("Recent Announcements:")
+                    for scope, msg in ann:
+                        lines.append(f"  - [{_trim(scope, 20)}] {_trim(msg, 110)}")
+                key_notes = conn.execute(
+                    "SELECT topic, message FROM notes WHERE topic IN ('pitfall','contract') ORDER BY id DESC LIMIT 5"
+                ).fetchall()
+                if key_notes:
+                    lines.append("Recent Pitfalls & Contracts:")
+                    for topic, msg in key_notes:
+                        lines.append(f"  - [{topic}] {_trim(msg, 110)}")
+                recent_landed = conn.execute(
+                    "SELECT task_id, verification, deployed FROM landed ORDER BY id DESC LIMIT 5"
+                ).fetchall()
+                if recent_landed:
+                    landed_bits = [
+                        f"{tid} ({'live' if dep else 'merged'})" for tid, _, dep in recent_landed
+                    ]
+                    lines.append("Recently Landed: " + ", ".join(landed_bits))
+
+            try:
+                has_meta = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is not None
+                last_looper = ""
+                if has_meta:
+                    row = conn.execute("SELECT value FROM meta WHERE key = 'last_looper_at'").fetchone()
+                    last_looper = (row[0] or "") if row else ""
+                if last_looper:
+                    friction = conn.execute("SELECT COUNT(*) FROM notes WHERE topic = 'friction' AND created_at > ?", (last_looper,)).fetchone()[0]
+                else:
+                    friction = conn.execute("SELECT COUNT(*) FROM notes WHERE topic = 'friction'").fetchone()[0]
+                if friction:
+                    lines.append(f"Open Friction Signals: {friction}")
+            except Exception:
+                pass
+            conn.close()
+            limit = HORIZON_MAX_CHARS + (800 if include_deep_reset else 0)
+            out = "\n".join(lines)
+            if len(out) > limit:
+                out = out[: limit - 3].rstrip() + "..."
+            return out
+        except Exception:
+            pass
+    bp = os.path.join(t3dir, "board.md")
+    if not os.path.isfile(bp):
+        return ""
+    try:
+        mapping = [("## waiting", "waiting"), ("## working", "working"), ("## ready", "ready"), ("## merged", "merged"), ("## queued", "queued")]
+        items: list[str] = []
+        sec, hdr = None, False
+        for raw in open(bp, "r", encoding="utf-8", errors="replace"):
+            line = raw.strip()
+            if line.startswith("## "):
+                low = line.lower()
+                sec = next((lbl for pref, lbl in mapping if low.startswith(pref)), None)
+                hdr = False
+                continue
+            if sec is None or not line.startswith("|"):
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if not cells or not hdr:
+                hdr = True
+                continue
+            if all(set(c) <= set(":- ") for c in cells):
+                continue
+            tid = cells[0].strip("*`~_ ")
+            if tid and tid.lower() not in ("-", "—", "none", "n/a") and not tid.startswith("<"):
+                title = _trim(cells[1] if len(cells) > 1 else "", 75)
+                items.append(f"  - [{sec}] {tid}: {title}")
+        if not items:
+            return ""
+        out = "Open Backlog (board.md):\n" + "\n".join(items[:18])
+        return out[: HORIZON_MAX_CHARS - 3].rstrip() + "..." if len(out) > HORIZON_MAX_CHARS else out
+    except OSError:
+        return ""
 
 
 def build_digest_directive(repo_root: str, style: str) -> str:
@@ -440,25 +567,36 @@ def build_cadence_refresh(
     goal: str,
     style: str,
     non_negotiables: str = "",
+    memory_text: str = "",
+    horizon: str = "",
     bloat_warn: str = "",
     post_compaction: bool = False,
 ) -> str:
     header = (
-        f"[Coordinator Post-Compaction Alignment Refresh — Turn {next_turn}]"
+        f"[Coordinator Post-Compaction Ground-Truth Reset — Turn {next_turn}]"
         if post_compaction
-        else f"[Coordinator Periodic Alignment Refresh — Turn {next_turn}]"
+        else f"[Coordinator Periodic Horizon Refresh — Turn {next_turn}]"
     )
     gl = f"North Star: {goal}\n" if goal else ""
-    nn = f"Project Non-Negotiables (re-pinned verbatim):\n{non_negotiables}\n" if non_negotiables else ""
+    nn = f"Project Non-Negotiables (re-pinned verbatim from disk):\n{non_negotiables}\n" if non_negotiables else ""
+    mm = f"Active Project Memory (lossless from `.t3-project/memory.md`):\n{memory_text}\n" if (post_compaction and memory_text) else ""
+    hz = f"Live Horizon Anchor (from `.t3-project/`):\n{horizon}\n" if horizon else ""
     bw = f"{bloat_warn}\n" if bloat_warn else ""
+    comp_line = (
+        "- Anti-telephone-game rule: compaction summaries decay across repeated compactions. If the summary above conflicts with the disk-sourced Ground Truth here (`instructions.md`, `memory.md`, `coord.db`), ALWAYS trust disk ground truth, run `coord.py status` if you need full details, and sync the native Tasks UI via `coord.py tasks-ui`.\n"
+        if post_compaction
+        else ""
+    )
     vl = (
         "- Voice (`technical-concise`): concise mobile-scannable subsystem facts; no raw internal IDs, 40-char SHAs, or log dumps.\n"
         if style == "technical-concise" else
         "- Voice (`pm-plain-english`): Workstream-grouped plain English for a Product Manager (outcomes & live status, zero SHAs/IDs/code paths).\n"
     )
     return (
-        f"{header}\n{gl}{nn}{bw}"
-        "Quick drift check:\n"
+        f"{header}\n{gl}{nn}{mm}{hz}{bw}"
+        "Single-thread long-horizon drift check:\n"
+        f"{comp_line}"
+        "- Single continuous thread: NEVER ask or suggest starting a fresh Coordinator thread or rotating threads — keep driving this single thread cleanly from `.t3-project/` ground truth.\n"
         f"{vl}"
         "- Ledger & Quiet-Work: use `coord.py`, keep `Merged != Done`, sync Tasks UI (`coord.py tasks-ui`, release-train rollups), require `--handoff` on `land` (no-ACK notes, <=8-line worker returns), and use `coord.py inbox` for decisions.\n"
         "- Rhythm & Looper: honor on-demand `\"update digest\"` in the 3-block format (Moved / #1 Slowdown & Fix / Needs Your Tap) and check `coord.py digest --only-if-active` for 2h Meta zoom-outs and Automated Looper triggers when friction accumulates.\n"
@@ -483,24 +621,33 @@ def main() -> int:
     if not root:
         return allow(is_ag)
 
-    ok, turns, transcript_lines, size_bytes, compacted = inspect_session(data.get("transcript_path") or data.get("transcriptPath") or "")
+    ok, turns, transcript_lines, compacted = inspect_session(data.get("transcript_path") or data.get("transcriptPath") or "")
     cleaned_prompt = clean_user_prompt(extract_user_prompt(data, transcript_lines))
     bare_exact = bool(cleaned_prompt and BARE_UPDATE_DIGEST_RE.fullmatch(cleaned_prompt))
     want_digest = bool(cleaned_prompt and UPDATE_DIGEST_RE.search(cleaned_prompt) and (ok or bare_exact))
     want_cadence = bool(ok and (compacted or (turns + 1) % REFRESH_INTERVAL == 0))
-    rotation_nudge = build_rotation_nudge(size_bytes) if ok else ""
 
-    if not want_digest and not want_cadence and not rotation_nudge:
+    if not want_digest and not want_cadence:
         return allow(is_ag)
 
-    goal, style, non_negotiables, bloat_warn = extract_project_brief(root)
+    goal, style, non_negotiables, memory_text, bloat_warn = extract_project_brief(root, include_memory=compacted)
     parts: list[str] = []
     if want_digest:
         parts.append(build_digest_directive(root, style))
     if want_cadence:
-        parts.append(build_cadence_refresh(turns + 1, goal, style, non_negotiables, bloat_warn, compacted))
-    if rotation_nudge:
-        parts.append(rotation_nudge)
+        horizon = extract_horizon_snapshot(root, include_deep_reset=compacted)
+        parts.append(
+            build_cadence_refresh(
+                turns + 1,
+                goal,
+                style,
+                non_negotiables,
+                memory_text,
+                horizon,
+                bloat_warn,
+                compacted,
+            )
+        )
     msg = "\n\n".join(parts)
 
     if is_ag:

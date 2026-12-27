@@ -922,7 +922,7 @@ class HooksE2ETestCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc, elapsed_ms
 
-    def test_16_large_5mib_transcript_bounded_reads_and_rotation_nudges(self) -> None:
+    def test_16_large_5mib_transcript_bounded_reads_no_rotation_nags(self) -> None:
         tr = os.path.join(self.root, "large-5mib.jsonl")
         pad = "x" * 2048
         with open(tr, "w", encoding="utf-8") as f:
@@ -959,7 +959,7 @@ class HooksE2ETestCase(unittest.TestCase):
             self.assertEqual(json.loads(r_sc.stdout)["decision"], "deny")
             self.assertLess(ms_sc, 200.0, f"stay-clean.py too slow on 5 MiB transcript: {ms_sc:.1f}ms")
 
-            # 2) cadence-refresh.py: >=4 MiB warning on invocationNum=0 in <200ms, silent on invocationNum!=0
+            # 2) cadence-refresh.py: <200ms on 5 MiB transcript, NO thread-rotation nag
             r_cr, ms_cr = self._run_hook_direct(
                 "cadence-refresh.py",
                 {
@@ -971,25 +971,10 @@ class HooksE2ETestCase(unittest.TestCase):
                 },
                 env_extra=base_env,
             )
-            cr_msg = json.loads(r_cr.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("Context-Rotation Warning", cr_msg)
-            self.assertNotIn("URGENT", cr_msg)
+            self.assertEqual(json.loads(r_cr.stdout), {})
             self.assertLess(ms_cr, 200.0, f"cadence-refresh.py too slow on 5 MiB transcript: {ms_cr:.1f}ms")
 
-            r_cr_inner, _ = self._run_hook_direct(
-                "cadence-refresh.py",
-                {
-                    "hookEventName": "PreInvocation",
-                    "invocationNum": 2,
-                    "cwd": self.root,
-                    "transcriptPath": tr,
-                    "lastUserInput": "status check",
-                },
-                env_extra=base_env,
-            )
-            self.assertEqual(json.loads(r_cr_inner.stdout), {})
-
-            # 3) task-sync.py: >=4 MiB rotation warning in <200ms
+            # 3) task-sync.py: <200ms on 5 MiB transcript, NO context-rotation popup
             r_ts, ms_ts = self._run_hook_direct(
                 "task-sync.py",
                 {
@@ -1000,37 +985,8 @@ class HooksE2ETestCase(unittest.TestCase):
                 },
                 env_extra=base_env,
             )
-            ts_out = json.loads(r_ts.stdout)
-            self.assertEqual(ts_out["decision"], "continue")
-            self.assertIn("Context-rotation warning", ts_out["reason"])
+            self.assertEqual(json.loads(r_ts.stdout), {})
             self.assertLess(ms_ts, 200.0, f"task-sync.py too slow on 5 MiB transcript: {ms_ts:.1f}ms")
-
-            # 4) 2x threshold (>=8 MiB default; tested via COORD_TRANSCRIPT_WARN_BYTES=2MiB so 5MiB >= 4MiB = 2x)
-            urgent_env = {**base_env, "COORD_TRANSCRIPT_WARN_BYTES": str(2 * 1024 * 1024)}
-            r_cr_urg, _ = self._run_hook_direct(
-                "cadence-refresh.py",
-                {
-                    "hookEventName": "PreInvocation",
-                    "invocationNum": 0,
-                    "cwd": self.root,
-                    "transcriptPath": tr,
-                    "lastUserInput": "status check",
-                },
-                env_extra=urgent_env,
-            )
-            self.assertIn("URGENT Context-Rotation Prompt", json.loads(r_cr_urg.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
-
-            r_ts_urg, _ = self._run_hook_direct(
-                "task-sync.py",
-                {
-                    "hookEventName": "Stop",
-                    "cwd": self.root,
-                    "transcriptPath": tr,
-                    "terminationReason": "NO_TOOL_CALL",
-                },
-                env_extra=urgent_env,
-            )
-            self.assertIn("URGENT context-rotation prompt", json.loads(r_ts_urg.stdout)["reason"])
 
     def test_17_cadence_refresh_incremental_turn_cache(self) -> None:
         entries = [{"type": "USER_INPUT", "content": "/project-coordinator go"}] + [
@@ -1133,7 +1089,7 @@ class HooksE2ETestCase(unittest.TestCase):
                 env_extra=env,
             )
             post_msg = json.loads(r_post.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("Post-Compaction Alignment Refresh", post_msg)
+            self.assertIn("Post-Compaction Ground-Truth Reset", post_msg)
             self.assertIn("Always verify against the real live instance.", post_msg)
 
             with open(tr, "a", encoding="utf-8") as f:
@@ -1163,6 +1119,66 @@ class HooksE2ETestCase(unittest.TestCase):
             self.assertIn("Turn 10", msg)
             self.assertIn("Brief Bloat Warning", msg)
 
+
+    def test_20_lossless_post_compaction_horizon_reset_and_false_positive_guard(self) -> None:
+        inst = os.path.join(self.root, ".t3-project", "instructions.md")
+        mem = os.path.join(self.root, ".t3-project", "memory.md")
+        with open(inst, "w", encoding="utf-8") as f:
+            f.write(
+                "# Project Instructions\n\n"
+                "## Non-Negotiables (Always Enforce)\n"
+                "1. Never skip real-device proof.\n\n"
+                "## Goal & Delivery\n"
+                "- **Goal:** Build reliable ultra-long-horizon coordinator.\n"
+            )
+        with open(mem, "w", encoding="utf-8") as f:
+            f.write("# Project Memory\n- Architecture invariant: SQLite WAL is single source of truth.\n")
+
+        self.run_coord("workstream", "--name", "Core Engine", "--goal", "Zero-decay orchestration", "--next", "Ship horizon anchor")
+        self.run_coord("add", "--id", "T-10", "--workstream", "Core Engine", "--title", "Pending decision on API", "--status", "waiting")
+        self.run_coord("add", "--id", "T-11", "--workstream", "Core Engine", "--title", "Queued backlog item", "--status", "queued", "--blocked-by", "T-10")
+        self.run_coord("note", "--author", "worker", "--topic", "pitfall", "--message", "Never parse full transcripts on every turn.")
+        self.run_coord("lock", "shared-device", "--owner", "worker-1", "--task", "T-10")
+
+        # Tool output merely mentioning CONTEXT_SUMMARY must NOT false-positive as a compaction
+        tr = self.write_transcript([
+            {"type": "USER_INPUT", "content": "/project-coordinator start"},
+            {"type": "GENERIC", "content": "grep matched CONTEXT_SUMMARY in a source file"},
+            {"type": "USER_INPUT", "content": "msg 2"},
+        ])
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            env = {"TMPDIR": isolated_tmp}
+            r_no_fp, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            self.assertEqual(json.loads(r_no_fp.stdout), {})
+
+            # Real Antigravity CHECKPOINT compaction triggers full lossless disk Ground-Truth Reset
+            with open(tr, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "content": "compacted"}) + "\n")
+                f.write(json.dumps({"type": "USER_INPUT", "content": "continue"}) + "\n")
+
+            r_reset, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            msg = json.loads(r_reset.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Post-Compaction Ground-Truth Reset", msg)
+            self.assertIn("Build reliable ultra-long-horizon coordinator", msg)
+            self.assertIn("Never skip real-device proof.", msg)
+            self.assertIn("SQLite WAL is single source of truth.", msg)
+            self.assertIn("Core Engine", msg)
+            self.assertIn("Ship horizon anchor", msg)
+            self.assertIn("T-10", msg)
+            self.assertIn("T-11", msg)
+            self.assertIn("shared-device (worker-1)", msg)
+            self.assertIn("Never parse full transcripts on every turn.", msg)
+            self.assertIn("Anti-telephone-game rule", msg)
+            self.assertIn("NEVER ask or suggest starting a fresh Coordinator thread", msg)
+            self.assertNotIn("Context-Rotation", msg)
 
 if __name__ == "__main__":
     unittest.main()
