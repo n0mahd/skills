@@ -10,7 +10,9 @@ import re
 import sys
 import tempfile
 
-REFRESH_INTERVAL = 20
+REFRESH_INTERVAL = 10
+BRIEF_WARN_BYTES = 10 * 1024
+NON_NEGOTIABLES_MAX_CHARS = 1800
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 256 * 1024
 DEFAULT_TRANSCRIPT_WARN_BYTES = 4 * 1024 * 1024
@@ -122,6 +124,28 @@ def turn_cache_path(transcript_path: str) -> str:
     return os.path.join(tempfile.gettempdir(), f"coord-turn-cache-{key}.json")
 
 
+def _is_compaction_bytes(raw_line: bytes) -> bool:
+    if (
+        b"CONTEXT_SUMMARY" not in raw_line
+        and b'"COMPACTION"' not in raw_line
+        and b'"CHECKPOINT"' not in raw_line
+        and b'"compact_boundary"' not in raw_line
+    ):
+        return False
+    try:
+        e = json.loads(raw_line.decode("utf-8", errors="replace"))
+    except Exception:
+        return True
+    if not isinstance(e, dict):
+        return False
+    t = str(e.get("type") or "").upper()
+    if t in ("COMPACTION", "CHECKPOINT", "CONTEXT_SUMMARY", "SUMMARY"):
+        return True
+    if str(e.get("subtype") or "").lower() == "compact_boundary":
+        return True
+    return b"CONTEXT_SUMMARY" in raw_line and t != "USER_INPUT"
+
+
 def _is_user_turn_bytes(raw_line: bytes) -> bool:
     if (
         b'"USER_INPUT"' not in raw_line
@@ -164,16 +188,17 @@ def _boundary_fingerprint(f, offset: int) -> str:
     return h.hexdigest()[:16]
 
 
-def count_user_turns_cached(transcript_path: str) -> int:
+def count_user_turns_cached(transcript_path: str) -> tuple[int, bool]:
     try:
         st = os.stat(transcript_path)
     except OSError:
-        return 0
+        return (0, False)
     inode, size = st.st_ino, st.st_size
     cpath = turn_cache_path(transcript_path)
 
     cached_offset = 0
     cached_turns = 0
+    cached_compactions = 0
     cached_fp = ""
     cache_candidate = False
     if os.path.isfile(cpath):
@@ -190,6 +215,7 @@ def count_user_turns_cached(transcript_path: str) -> int:
             ):
                 cached_offset = c["byte_offset"]
                 cached_turns = c["turns"]
+                cached_compactions = int(c.get("compactions") or 0)
                 cached_fp = c["boundary_fp"]
                 cache_candidate = True
         except Exception:
@@ -197,41 +223,65 @@ def count_user_turns_cached(transcript_path: str) -> int:
 
     persisted_offset = 0
     persisted_turns = 0
+    persisted_compactions = 0
     trailing_turns = 0
+    trailing_compactions = 0
+    used_cache = False
+    tail_compaction_recent = False
+    recent_flags: list[bool] = []
     new_fp = ""
     try:
         with open(transcript_path, "rb") as f:
             if cache_candidate and _boundary_fingerprint(f, cached_offset) == cached_fp:
                 if cached_offset == size:
-                    return cached_turns
+                    return (cached_turns, False)
                 persisted_offset = cached_offset
                 persisted_turns = cached_turns
+                persisted_compactions = cached_compactions
+                used_cache = True
             f.seek(persisted_offset)
             for raw_line in f:
                 is_turn = _is_user_turn_bytes(raw_line)
+                is_comp = _is_compaction_bytes(raw_line)
+                recent_flags.append(is_comp)
+                if len(recent_flags) > 4:
+                    recent_flags.pop(0)
                 if raw_line.endswith(b"\n"):
                     persisted_offset += len(raw_line)
                     if is_turn:
                         persisted_turns += 1
+                    if is_comp:
+                        persisted_compactions += 1
                 else:
                     if is_turn:
                         trailing_turns += 1
+                    if is_comp:
+                        trailing_compactions += 1
             new_fp = _boundary_fingerprint(f, persisted_offset)
+            tail_compaction_recent = any(recent_flags)
     except OSError:
-        return persisted_turns
+        return (persisted_turns, False)
 
     try:
         tmp = f"{cpath}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as wf:
             json.dump(
-                {"inode": inode, "byte_offset": persisted_offset, "turns": persisted_turns, "boundary_fp": new_fp},
+                {
+                    "inode": inode,
+                    "byte_offset": persisted_offset,
+                    "turns": persisted_turns,
+                    "compactions": persisted_compactions,
+                    "boundary_fp": new_fp,
+                },
                 wf,
             )
         os.replace(tmp, cpath)
     except OSError:
         pass
 
-    return persisted_turns + trailing_turns
+    total_compactions = persisted_compactions + trailing_compactions
+    compacted_since = (total_compactions > cached_compactions) if used_cache else tail_compaction_recent
+    return (persisted_turns + trailing_turns, compacted_since)
 
 
 def build_rotation_nudge(size_bytes: int) -> str:
@@ -255,23 +305,23 @@ def build_rotation_nudge(size_bytes: int) -> str:
     )
 
 
-def inspect_session(transcript_path: str) -> tuple[bool, int, list[str], int]:
+def inspect_session(transcript_path: str) -> tuple[bool, int, list[str], int, bool]:
     if not transcript_path or not os.path.isfile(transcript_path):
-        return (False, 0, [], 0)
+        return (False, 0, [], 0, False)
     try:
         size_bytes = os.path.getsize(transcript_path)
         head_lines, tail_lines = read_head_tail_lines(transcript_path)
     except OSError:
-        return (False, 0, [], 0)
+        return (False, 0, [], 0, False)
     if head_lines is tail_lines:
         sample_lines = head_lines[:60] + (head_lines[-120:] if len(head_lines) > 60 else [])
     else:
         sample_lines = head_lines[:60] + tail_lines[-120:]
     sample = "\n".join(sample_lines).lower()
     if not any(m in sample for m in MARKERS):
-        return (False, 0, tail_lines, size_bytes)
-    turns = count_user_turns_cached(transcript_path)
-    return (True, turns, tail_lines, size_bytes)
+        return (False, 0, tail_lines, size_bytes, False)
+    turns, compacted = count_user_turns_cached(transcript_path)
+    return (True, turns, tail_lines, size_bytes, compacted)
 
 
 def extract_user_prompt(data: dict, transcript_lines: list[str]) -> str:
@@ -318,25 +368,47 @@ def clean_user_prompt(raw: str) -> str:
     return cleaned.strip()
 
 
-def extract_goal_and_style(repo_root: str) -> tuple[str, str]:
-    inst = os.path.join(repo_root, ".t3-project", "instructions.md")
+def extract_project_brief(repo_root: str) -> tuple[str, str, str, str]:
+    t3dir = os.path.join(repo_root, ".t3-project")
+    inst = os.path.join(t3dir, "instructions.md")
+    mem = os.path.join(t3dir, "memory.md")
+    bloat_warn = ""
+    try:
+        ib = os.path.getsize(inst) if os.path.isfile(inst) else 0
+        mb = os.path.getsize(mem) if os.path.isfile(mem) else 0
+        if ib + mb > BRIEF_WARN_BYTES:
+            bloat_warn = (
+                f"[Brief Bloat Warning: instructions.md ({ib} B) + memory.md ({mb} B) = {ib + mb} B > 10 KiB] "
+                "Prune stale history into `.t3-project/archive.md` so standing rules stay sharp."
+            )
+    except OSError:
+        pass
     if not os.path.isfile(inst):
-        return ("", "pm-plain-english")
+        return ("", "pm-plain-english", "", bloat_warn)
     try:
         text = open(inst, "r", encoding="utf-8", errors="replace").read()
     except OSError:
-        return ("", "pm-plain-english")
+        return ("", "pm-plain-english", "", bloat_warn)
     goal, in_goal = "", False
+    in_nonneg = False
+    nonneg_lines: list[str] = []
     for raw in text.splitlines():
         s = raw.strip()
         if s.startswith("## "):
-            in_goal = s.lower().startswith("## goal")
+            low = s.lower()
+            in_goal = low.startswith("## goal")
+            in_nonneg = low.startswith("## non-negotiable")
             continue
-        if in_goal and s and not s.startswith("<"):
+        if in_goal and not goal and s and not s.startswith("<"):
             goal = s[:220]
-            break
+        if in_nonneg and s:
+            nonneg_lines.append(s)
+    nonneg = "\n".join(nonneg_lines)
+    if len(nonneg) > NON_NEGOTIABLES_MAX_CHARS:
+        nonneg = nonneg[: NON_NEGOTIABLES_MAX_CHARS - 3].rstrip() + "..."
     m = re.search(r"reporting\s+style[^:\n]*:\s*`?([a-z0-9_-]+)`?", text, re.IGNORECASE)
-    return (goal, "technical-concise" if (m and "technical" in m.group(1).lower()) else "pm-plain-english")
+    style = "technical-concise" if (m and "technical" in m.group(1).lower()) else "pm-plain-english"
+    return (goal, style, nonneg, bloat_warn)
 
 
 def build_digest_directive(repo_root: str, style: str) -> str:
@@ -363,18 +435,32 @@ def build_digest_directive(repo_root: str, style: str) -> str:
     )
 
 
-def build_cadence_refresh(next_turn: int, goal: str, style: str) -> str:
+def build_cadence_refresh(
+    next_turn: int,
+    goal: str,
+    style: str,
+    non_negotiables: str = "",
+    bloat_warn: str = "",
+    post_compaction: bool = False,
+) -> str:
+    header = (
+        f"[Coordinator Post-Compaction Alignment Refresh — Turn {next_turn}]"
+        if post_compaction
+        else f"[Coordinator Periodic Alignment Refresh — Turn {next_turn}]"
+    )
     gl = f"North Star: {goal}\n" if goal else ""
+    nn = f"Project Non-Negotiables (re-pinned verbatim):\n{non_negotiables}\n" if non_negotiables else ""
+    bw = f"{bloat_warn}\n" if bloat_warn else ""
     vl = (
         "- Voice (`technical-concise`): concise mobile-scannable subsystem facts; no raw internal IDs, 40-char SHAs, or log dumps.\n"
         if style == "technical-concise" else
         "- Voice (`pm-plain-english`): Workstream-grouped plain English for a Product Manager (outcomes & live status, zero SHAs/IDs/code paths).\n"
     )
     return (
-        f"[Coordinator Periodic Alignment Refresh — Turn {next_turn}]\n{gl}"
+        f"{header}\n{gl}{nn}{bw}"
         "Quick drift check:\n"
         f"{vl}"
-        "- Ledger & Quiet-Work: use `coord.py`, keep `Merged != Done`, sync Tasks UI (`coord.py tasks-ui`, release-train rollups), require `--handoff` on `land` (no-ACK notes), and use `coord.py inbox` for decisions.\n"
+        "- Ledger & Quiet-Work: use `coord.py`, keep `Merged != Done`, sync Tasks UI (`coord.py tasks-ui`, release-train rollups), require `--handoff` on `land` (no-ACK notes, <=8-line worker returns), and use `coord.py inbox` for decisions.\n"
         "- Rhythm & Looper: honor on-demand `\"update digest\"` in the 3-block format (Moved / #1 Slowdown & Fix / Needs Your Tap) and check `coord.py digest --only-if-active` for 2h Meta zoom-outs and Automated Looper triggers when friction accumulates.\n"
         "- Stay lean & safe: delegate code edits, large reads, builds/tests, and CI SSH debugging; `task_cancel` superseded tasks before replacing on shared hardware.\n"
         "- Visual proof gate: require preserved real-app PNGs (`coord.py land --media`) independently inspected by a Reviewer — never mock/unit-test renders, even when user approval gates are lifted."
@@ -397,22 +483,22 @@ def main() -> int:
     if not root:
         return allow(is_ag)
 
-    ok, turns, transcript_lines, size_bytes = inspect_session(data.get("transcript_path") or data.get("transcriptPath") or "")
+    ok, turns, transcript_lines, size_bytes, compacted = inspect_session(data.get("transcript_path") or data.get("transcriptPath") or "")
     cleaned_prompt = clean_user_prompt(extract_user_prompt(data, transcript_lines))
     bare_exact = bool(cleaned_prompt and BARE_UPDATE_DIGEST_RE.fullmatch(cleaned_prompt))
     want_digest = bool(cleaned_prompt and UPDATE_DIGEST_RE.search(cleaned_prompt) and (ok or bare_exact))
-    want_cadence = bool(ok and (turns + 1) % REFRESH_INTERVAL == 0)
+    want_cadence = bool(ok and (compacted or (turns + 1) % REFRESH_INTERVAL == 0))
     rotation_nudge = build_rotation_nudge(size_bytes) if ok else ""
 
     if not want_digest and not want_cadence and not rotation_nudge:
         return allow(is_ag)
 
-    goal, style = extract_goal_and_style(root)
+    goal, style, non_negotiables, bloat_warn = extract_project_brief(root)
     parts: list[str] = []
     if want_digest:
         parts.append(build_digest_directive(root, style))
     if want_cadence:
-        parts.append(build_cadence_refresh(turns + 1, goal, style))
+        parts.append(build_cadence_refresh(turns + 1, goal, style, non_negotiables, bloat_warn, compacted))
     if rotation_nudge:
         parts.append(rotation_nudge)
     msg = "\n\n".join(parts)

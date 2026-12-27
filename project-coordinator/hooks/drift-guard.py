@@ -128,6 +128,38 @@ def summarize(t3dir: str) -> tuple[bool, str]:
     return (False, " | ".join(parts) if parts else "No open tasks recorded in board.md.")
 
 
+def read_non_negotiables_and_bloat(t3dir: str) -> tuple[str, str]:
+    inst = os.path.join(t3dir, "instructions.md")
+    mem = os.path.join(t3dir, "memory.md")
+    bloat = ""
+    try:
+        ib = os.path.getsize(inst) if os.path.isfile(inst) else 0
+        mb = os.path.getsize(mem) if os.path.isfile(mem) else 0
+        if ib + mb > 10 * 1024:
+            bloat = f"Brief bloat warning: instructions.md ({ib} B) + memory.md ({mb} B) > 10 KiB — prune stale history into archive.md."
+    except OSError:
+        pass
+    if not os.path.isfile(inst):
+        return ("", bloat)
+    try:
+        text = open(inst, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ("", bloat)
+    in_nn = False
+    lines = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("## "):
+            in_nn = s.lower().startswith("## non-negotiable")
+            continue
+        if in_nn and s:
+            lines.append(s)
+    nn = "\n".join(lines)
+    if len(nn) > 1800:
+        nn = nn[:1797].rstrip() + "..."
+    return (nn, bloat)
+
+
 def main() -> int:
     try:
         data = json.load(sys.stdin)
@@ -153,9 +185,13 @@ def main() -> int:
         if has_db else
         "1. Re-read `.t3-project/instructions.md`, `memory.md`, and `board.md`, and re-sync plain-English native Tasks UI."
     )
+    non_neg, bloat_warn = read_non_negotiables_and_bloat(t3dir)
+    nn_block = f"Project Non-Negotiables:\n{non_neg}\n" if non_neg else ""
+    bw_block = f"{bloat_warn}\n" if bloat_warn else ""
     msg = (
         "[Project Coordinator Drift Guard — `.t3-project/` detected]\n"
         f"Current snapshot: {summary}\n"
+        f"{nn_block}{bw_block}"
         "If this thread is running as a Project Coordinator:\n"
         f"{first}\n"
         "2. Atomic ledger & Quiet-Work blackboard: record every ask before dispatch (`coord.py add`), use `--handoff` on `land`, and keep `note` strictly for `pitfall`/`contract`/`reuse`/`friction` (no ACKs).\n"

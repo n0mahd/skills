@@ -1090,5 +1090,79 @@ class HooksE2ETestCase(unittest.TestCase):
             self.assertEqual(c3["byte_offset"], os.path.getsize(tr))
 
 
+
+    def test_18_non_negotiables_and_post_compaction_refresh(self) -> None:
+        inst = os.path.join(self.root, ".t3-project", "instructions.md")
+        with open(inst, "w", encoding="utf-8") as f:
+            f.write(
+                "# Project Instructions\n\n"
+                "## Non-Negotiables (Always Enforce)\n"
+                "1. Always verify against the real live instance.\n"
+                "2. Swarm broad multi-surface audits.\n\n"
+                "## Goal\nShip clean software.\n"
+            )
+        r_dg, _ = self._run_hook_direct(
+            "drift-guard.py",
+            {"hookEventName": "SessionStart", "cwd": self.root},
+        )
+        dg_msg = json.loads(r_dg.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Project Non-Negotiables:", dg_msg)
+        self.assertIn("Always verify against the real live instance.", dg_msg)
+
+        tr = self.write_transcript([
+            {"type": "USER_INPUT", "content": "/project-coordinator start"},
+            {"type": "USER_INPUT", "content": "msg 1"},
+            {"type": "USER_INPUT", "content": "msg 2"},
+        ])
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            env = {"TMPDIR": isolated_tmp}
+            r_pre, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            self.assertEqual(json.loads(r_pre.stdout), {})
+
+            with open(tr, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "COMPACTION", "summary": "compacted history"}) + "\n")
+                f.write(json.dumps({"type": "USER_INPUT", "content": "msg 3"}) + "\n")
+
+            r_post, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            post_msg = json.loads(r_post.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Post-Compaction Alignment Refresh", post_msg)
+            self.assertIn("Always verify against the real live instance.", post_msg)
+
+            with open(tr, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "msg 4"}) + "\n")
+            r_quiet, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra=env,
+            )
+            self.assertEqual(json.loads(r_quiet.stdout), {})
+
+    def test_19_cadence_refresh_turn_10_and_brief_bloat_warning(self) -> None:
+        mem = os.path.join(self.root, ".t3-project", "memory.md")
+        with open(mem, "w", encoding="utf-8") as f:
+            f.write("# Memory\n" + ("x" * 12000) + "\n")
+        entries = [{"type": "USER_INPUT", "content": "/project-coordinator go"}] + [
+            {"type": "USER_INPUT", "content": f"msg {i}"} for i in range(8)
+        ]
+        tr10 = self.write_transcript(entries)
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            r10, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr10},
+                env_extra={"TMPDIR": isolated_tmp},
+            )
+            msg = json.loads(r10.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Turn 10", msg)
+            self.assertIn("Brief Bloat Warning", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

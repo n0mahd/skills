@@ -44,7 +44,7 @@ Run and verify before reporting done:
 - **Not authorized**: Do this work directly without spawning sub-agents.
 - **Authorized (read-only / verification only)**: You may spawn native read-only sub-agents for parallel codebase exploration, test/typecheck runs, or an independent self-review before finishing. Do NOT spawn sub-agents that edit files, and do NOT allow nested sub-agents (max depth 2).
 
-## Required Final Report (keep under 25 lines)
+## Required Final Report (keep under 8 lines (put full details in `coord.py land --handoff`))
 Return:
 1. **Status**: Done | Blocked | Needs Decision
 2. **Branch & PR**: `<branch>` / `<PR URL or none>`
@@ -228,7 +228,7 @@ Repeat until `coord.py claim` returns `{"claimed": null}`:
 5. **Quiet-Work notes (no ACKs)**: Only post `coord.py note` for real `pitfall`, `contract`, `reuse` (new shared helper), or `friction` (slow path/CI flake) signals — never chatty ACK messages.
 6. **Land with handoff**: `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> land <task-id> --author <worker-id> --branch <branch> --pr <pr-url> --sha <sha> --verification "<summary>" --proof "<proof>" --handoff "<1-3 concise bullets>" [--media <path[,path...]>] --status ready` (for UI/visual changes, preserve real-app PNGs on disk until independent review finishes — never mock/unit-test offscreen renders).
    - If blocked on a product decision or off-limits conflict, run `coord.py update <task-id> --status waiting --stage "needs decision" --details "<why>" --choices "Approve|Revise|Park"`, post a `note`, and move on to the next claimable subtask.
-- **Required Final Report (under 25 lines)**: list every `<task-id>` landed (branch, PR URL, verification summary), any `<task-id>` moved to `waiting`, and key notes posted to the blackboard.
+- **Required Final Report (under 8 lines (put full details in `coord.py land --handoff`))**: list every `<task-id>` landed (branch, PR URL, verification summary), any `<task-id>` moved to `waiting`, and key notes posted to the blackboard.
 
 ---
 
