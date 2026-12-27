@@ -51,7 +51,7 @@ def read_brief_meta(t3dir: str) -> tuple[str, str, str, str]:
         ib = os.path.getsize(inst) if os.path.isfile(inst) else 0
         mb = os.path.getsize(mem) if os.path.isfile(mem) else 0
         if ib + mb > 10 * 1024:
-            bloat = f"Brief bloat warning: instructions.md ({ib} B) + memory.md ({mb} B) > 10 KiB — prune stale history into archive.md."
+            bloat = f"Brief bloat warning: instructions.md ({ib} B) + memory.md ({mb} B) > 10 KiB — dispatch Project Hygiene (mini-dream) worker + `coord.py prune`."
     except OSError:
         pass
     if not os.path.isfile(inst):
@@ -87,7 +87,16 @@ def summarize(t3dir: str) -> tuple[bool, str, str]:
     if os.path.isfile(db):
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
-            ws_rows = conn.execute("SELECT name, next_milestone FROM workstreams ORDER BY name").fetchall()
+            ws_cols = {r[1] for r in conn.execute("PRAGMA table_info('workstreams')").fetchall()}
+            has_ws_status = "status" in ws_cols
+            ws_where = "WHERE COALESCE(w.status, 'active') != 'archived' OR COALESCE(ot.open_cnt, 0) > 0" if has_ws_status else ""
+            ws_rows = conn.execute(
+                "SELECT w.name, w.next_milestone FROM workstreams w "
+                "LEFT JOIN (SELECT workstream, COUNT(*) AS open_cnt FROM tasks "
+                "WHERE status IN ('waiting','working','ready','merged','queued') GROUP BY workstream) ot "
+                f"ON ot.workstream = w.name {ws_where} "
+                "ORDER BY CASE WHEN COALESCE(ot.open_cnt, 0) > 0 THEN 0 ELSE 1 END, COALESCE(ot.open_cnt, 0) DESC, w.updated_at DESC"
+            ).fetchall()
             ws_lines = [
                 f"  - {_trim(n, 40)}" + (f" (Next: {_trim(nxt, 70)})" if (nxt or "").strip() else "")
                 for n, nxt in ws_rows[:8]

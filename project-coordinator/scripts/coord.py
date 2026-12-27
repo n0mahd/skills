@@ -32,6 +32,11 @@ VALID_KINDS = ("assigned", "subtask", "gap")
 
 BRIEF_BUDGET_OK_BYTES = 10240
 BRIEF_BUDGET_WARN_BYTES = 16384
+DURABLE_NOTE_TOPICS = frozenset({"pitfall", "contract", "reuse", "friction"})
+
+WORKSTREAM_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("status", "TEXT NOT NULL DEFAULT 'active'"),
+)
 
 TASK_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("handoff", "TEXT NOT NULL DEFAULT ''"),
@@ -68,6 +73,7 @@ CREATE TABLE IF NOT EXISTS workstreams (
     name TEXT PRIMARY KEY,
     goal TEXT NOT NULL DEFAULT '',
     next_milestone TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -391,6 +397,10 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(SCHEMA_SQL)
+    ws_cols = {r["name"] for r in conn.execute("PRAGMA table_info('workstreams')").fetchall()}
+    for col_name, col_def in WORKSTREAM_MIGRATION_COLUMNS:
+        if col_name not in ws_cols:
+            conn.execute(f"ALTER TABLE workstreams ADD COLUMN {col_name} {col_def}")
     existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info('tasks')").fetchall()}
     for col_name, col_def in TASK_MIGRATION_COLUMNS:
         if col_name not in existing_cols:
@@ -417,17 +427,27 @@ def next_task_id(conn: sqlite3.Connection, prefix: str = "T") -> str:
 
 def ensure_workstream(conn: sqlite3.Connection, name: str, goal: str = "", next_milestone: str = "") -> None:
     now = utc_now()
-    existing = conn.execute("SELECT name FROM workstreams WHERE name = ?", (name,)).fetchone()
+    existing = conn.execute("SELECT name, status FROM workstreams WHERE name = ?", (name,)).fetchone()
     if not existing:
         conn.execute(
-            "INSERT INTO workstreams(name, goal, next_milestone, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO workstreams(name, goal, next_milestone, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)",
             (name, goal, next_milestone, now, now),
         )
-    elif goal or next_milestone:
+    elif goal or next_milestone or (existing["status"] or "active") != "active":
         conn.execute(
-            "UPDATE workstreams SET goal = COALESCE(NULLIF(?, ''), goal), next_milestone = COALESCE(NULLIF(?, ''), next_milestone), updated_at = ? WHERE name = ?",
+            "UPDATE workstreams SET goal = COALESCE(NULLIF(?, ''), goal), next_milestone = COALESCE(NULLIF(?, ''), next_milestone), status = 'active', updated_at = ? WHERE name = ?",
             (goal, next_milestone, now, name),
         )
+
+
+def cleanup_task_ephemeral_notes(conn: sqlite3.Connection, task_id: str) -> int:
+    """Delete throwaway/ephemeral sibling notes tied to a completed/canceled task, keeping durable topics."""
+    placeholders = ",".join("?" for _ in DURABLE_NOTE_TOPICS)
+    cur = conn.execute(
+        f"DELETE FROM notes WHERE task_id = ? AND lower(trim(topic)) NOT IN ({placeholders})",
+        (task_id, *sorted(DURABLE_NOTE_TOPICS)),
+    )
+    return cur.rowcount or 0
 
 
 def find_unblocked_tasks(conn: sqlite3.Connection, pool: str = "", kind: str = "") -> list[dict[str, Any]]:
@@ -565,13 +585,15 @@ def render_board(conn: sqlite3.Connection, board_path: str) -> None:
 
     for ws in ws_names:
         wt = [t for t in tasks if t["workstream"] == ws and t["status"] != "canceled"]
-        if not wt:
-            continue
+        meta = ws_meta.get(ws, {})
         done_n = sum(1 for t in wt if t["status"] == "done")
         merged_n = sum(1 for t in wt if t["status"] == "merged")
         active_n = sum(1 for t in wt if t["status"] in ("working", "ready", "waiting", "queued"))
+        if (meta.get("status") or "active") == "archived" and active_n == 0 and merged_n == 0:
+            continue
+        if not wt and not (meta.get("goal") or meta.get("next_milestone")):
+            continue
         live_str = "Yes" if (done_n == len(wt) and done_n > 0) else ("Merged, awaiting deploy" if merged_n and not active_n else "Not yet")
-        meta = ws_meta.get(ws, {})
         lines.append(
             f"| {md_cell(ws)} | {md_cell(meta.get('goal', ''))} | {done_n}/{len(wt)} done"
             + (f", {merged_n} awaiting deploy" if merged_n else "")
@@ -1117,6 +1139,157 @@ def brief_budget_recommendation(budget: dict[str, Any]) -> str:
     return "Standing brief is within the 10 KiB budget."
 
 
+def _find_prunable_items(
+    conn: sqlite3.Connection,
+    keep_hours: float = 24.0,
+    keep_announce: int = 5,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    ref_dt = now_dt or dt.datetime.now(dt.timezone.utc)
+    cutoff_dt = ref_dt - dt.timedelta(hours=max(0.0, keep_hours))
+    cutoff_iso = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    open_ws = {
+        r["workstream"]
+        for r in conn.execute(
+            "SELECT DISTINCT workstream FROM tasks WHERE status IN ('waiting','working','ready','merged','queued')"
+        ).fetchall()
+    }
+    idle_workstreams = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT name, goal, next_milestone, updated_at FROM workstreams WHERE status != 'archived' ORDER BY name"
+        ).fetchall()
+        if r["name"] not in open_ws
+    ]
+
+    active_task_ids = {
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM tasks WHERE status IN ('waiting','working','ready','merged','queued')"
+        ).fetchall()
+    }
+    ephemeral_notes: list[dict[str, Any]] = []
+    for r in conn.execute("SELECT id, author, task_id, topic, message, created_at FROM notes ORDER BY id ASC").fetchall():
+        topic = (r["topic"] or "").strip().lower()
+        if topic in DURABLE_NOTE_TOPICS:
+            continue
+        tid = (r["task_id"] or "").strip()
+        if tid:
+            if tid not in active_task_ids:
+                ephemeral_notes.append(dict(r))
+        else:
+            if keep_hours <= 0 or (r["created_at"] or "") <= cutoff_iso:
+                ephemeral_notes.append(dict(r))
+
+    all_ann = [dict(r) for r in conn.execute("SELECT id, author, scope, message, created_at FROM announce ORDER BY id DESC").fetchall()]
+    stale_announces = all_ann[max(0, keep_announce):]
+
+    expired_locks = conn.execute("SELECT COUNT(*) FROM locks WHERE expires_at <= ?", (utc_now(),)).fetchone()[0]
+    return {
+        "idle_workstreams": idle_workstreams,
+        "ephemeral_notes": ephemeral_notes,
+        "stale_announces": stale_announces,
+        "expired_locks": expired_locks,
+    }
+
+
+def evaluate_hygiene(
+    conn: sqlite3.Connection,
+    t3_dir: str,
+    budget: dict[str, Any] | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    b = budget or compute_brief_budget(t3_dir)
+    last_hygiene = get_meta(conn, "last_hygiene_at")
+    if last_hygiene:
+        landed_since = conn.execute("SELECT COUNT(*) FROM landed WHERE created_at > ?", (last_hygiene,)).fetchone()[0]
+    else:
+        landed_since = conn.execute("SELECT COUNT(*) FROM landed").fetchone()[0]
+    prunable = _find_prunable_items(conn, keep_hours=24.0, keep_announce=5, now_dt=now_dt)
+    reasons: list[str] = []
+    if b["status"] in ("warn", "bloat"):
+        reasons.append(f"standing brief {b['combined_bytes']}B > 10 KiB ({b['status']})")
+    if landed_since >= 15:
+        reasons.append(f"{landed_since} landings since last hygiene pass")
+    if len(prunable["ephemeral_notes"]) >= 25:
+        reasons.append(f"{len(prunable['ephemeral_notes'])} prunable ephemeral notes")
+    if len(prunable["idle_workstreams"]) >= 5:
+        reasons.append(f"{len(prunable['idle_workstreams'])} idle workstreams")
+    return {
+        "hygiene_recommended": bool(reasons),
+        "hygiene_reasons": reasons,
+        "last_hygiene_at": last_hygiene,
+        "landed_since_hygiene": landed_since,
+        "prunable_ephemeral_notes": len(prunable["ephemeral_notes"]),
+        "idle_workstreams": len(prunable["idle_workstreams"]),
+        "stale_announces": len(prunable["stale_announces"]),
+    }
+
+
+def prune_coord_db(
+    conn: sqlite3.Connection,
+    t3_dir: str,
+    keep_hours: float = 24.0,
+    keep_announce: int = 5,
+    dry_run: bool = False,
+    write_archive: bool = True,
+) -> dict[str, Any]:
+    prunable = _find_prunable_items(conn, keep_hours=keep_hours, keep_announce=keep_announce)
+    idle_ws = prunable["idle_workstreams"]
+    eph_notes = prunable["ephemeral_notes"]
+    stale_ann = prunable["stale_announces"]
+    expired_locks = prunable["expired_locks"]
+
+    summary = {
+        "dry_run": dry_run,
+        "archived_workstreams": [w["name"] for w in idle_ws],
+        "pruned_ephemeral_notes": len(eph_notes),
+        "pruned_announcements": len(stale_ann),
+        "purged_expired_locks": expired_locks,
+        "archive_path": "",
+    }
+    if dry_run:
+        return summary
+
+    archive_path = os.path.join(t3_dir, "archive.md")
+    if write_archive and (idle_ws or eph_notes or stale_ann):
+        now = utc_now()
+        sec: list[str] = [f"\n## Coord Prune Snapshot ({now})"]
+        if idle_ws:
+            sec.append("### Archived Idle Workstreams")
+            for w in idle_ws:
+                g = f" — {w['goal']}" if (w.get("goal") or "").strip() else ""
+                sec.append(f"- **{w['name']}**{g}")
+        if stale_ann:
+            sec.append(f"### Archived Announcements ({len(stale_ann)})")
+            for a in stale_ann:
+                sec.append(f"- [#{a['id']} {a['scope']} {a['created_at']}] {a['message']}")
+        if eph_notes:
+            sec.append(f"### Pruned Ephemeral Notes ({len(eph_notes)})")
+            for n in eph_notes:
+                tid = f" task={n['task_id']}" if n.get("task_id") else ""
+                sec.append(f"- [#{n['id']} {n['author']}/{n['topic']}{tid} {n['created_at']}] {n['message']}")
+        with open(archive_path, "a", encoding="utf-8") as af:
+            af.write("\n".join(sec) + "\n")
+        summary["archive_path"] = archive_path
+
+    now = utc_now()
+    conn.execute("BEGIN IMMEDIATE")
+    if idle_ws:
+        conn.executemany(
+            "UPDATE workstreams SET status = 'archived', updated_at = ? WHERE name = ?",
+            [(now, w["name"]) for w in idle_ws],
+        )
+    if eph_notes:
+        conn.executemany("DELETE FROM notes WHERE id = ?", [(n["id"],) for n in eph_notes])
+    if stale_ann:
+        conn.executemany("DELETE FROM announce WHERE id = ?", [(a["id"],) for a in stale_ann])
+    purge_expired_locks(conn)
+    conn.execute("COMMIT")
+    return summary
+
+
 def build_digest_data(
     conn: sqlite3.Connection,
     meta_hours: float = 2.0,
@@ -1226,6 +1399,8 @@ def build_digest_data(
         looper_threshold=looper_threshold,
     )
 
+    brief_budget = compute_brief_budget(t3_dir) if t3_dir else compute_brief_budget(".")
+    hygiene = evaluate_hygiene(conn, t3_dir or ".", budget=brief_budget, now_dt=now_dt)
     return {
         "emit": True,
         "is_active": is_active,
@@ -1239,7 +1414,9 @@ def build_digest_data(
         "meta_prompts": list(META_CHECK_PROMPTS) if meta_check_due else [],
         "friction_signals": friction_signals,
         "looper_recommended": looper_recommended,
-        "brief_budget": compute_brief_budget(t3_dir) if t3_dir else compute_brief_budget("."),
+        "brief_budget": brief_budget,
+        "hygiene_recommended": hygiene["hygiene_recommended"],
+        "hygiene_reasons": hygiene["hygiene_reasons"],
     }
 
 
@@ -1277,6 +1454,8 @@ def render_digest_text(data: dict[str, Any]) -> str:
             lines.append(f"  - {sig['message']}")
     if not has_slowdown:
         lines.append("  None right now.")
+    if data.get("hygiene_recommended"):
+        lines.append("  - Project Hygiene pass recommended: " + "; ".join(data.get("hygiene_reasons") or []))
     if data["meta_check_due"]:
         lines.append("  2h Meta Check:")
         for pr in data["meta_prompts"]:
@@ -1420,6 +1599,7 @@ def main(argv: list[str] | None = None) -> int:
     dg_p.add_argument("--mark-sent", action="store_true", help="Record last_digest_at in meta")
     dg_p.add_argument("--mark-meta", action="store_true", help="Record last_meta_check_at in meta")
     dg_p.add_argument("--mark-looper", action="store_true", help="Record last_looper_at in meta")
+    dg_p.add_argument("--mark-hygiene", action="store_true", help="Record last_hygiene_at in meta")
     dg_p.add_argument("--json", dest="cmd_json", action="store_true")
 
     lk_p = sub.add_parser("lock", help="Acquire or renew an exclusive resource/hardware lock")
@@ -1439,6 +1619,13 @@ def main(argv: list[str] | None = None) -> int:
 
     hl_p = sub.add_parser("health", help="Report standing brief budget (instructions.md + memory.md) and hygiene recommendations")
     hl_p.add_argument("--json", dest="cmd_json", action="store_true")
+
+    pr_p = sub.add_parser("prune", help="Archive idle workstreams, prune completed/old ephemeral notes & stale announcements")
+    pr_p.add_argument("--dry-run", action="store_true", help="Preview what would be pruned without modifying coord.db")
+    pr_p.add_argument("--keep-hours", type=float, default=24.0, help="Keep unlinked ephemeral notes newer than N hours (default: 24)")
+    pr_p.add_argument("--keep-announce", type=int, default=5, help="Keep latest N announcements (default: 5)")
+    pr_p.add_argument("--no-archive", action="store_true", help="Do not append pruned summary to .t3-project/archive.md")
+    pr_p.add_argument("--json", dest="cmd_json", action="store_true")
 
     args = p.parse_args(argv)
     as_json = bool(args.json or getattr(args, "cmd_json", False))
@@ -1539,6 +1726,7 @@ def main(argv: list[str] | None = None) -> int:
                 updates["completed_at"] = now
             if new_status in EXIT_STATUSES:
                 conn.execute("DELETE FROM locks WHERE task_id = ?", (args.id,))
+                cleanup_task_ephemeral_notes(conn, args.id)
             cols_sql = ", ".join(f"{k} = ?" for k in updates)
             try:
                 conn.execute(f"UPDATE tasks SET {cols_sql} WHERE id = ?", [*updates.values(), args.id])
@@ -1624,6 +1812,8 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 )
                 conn.execute("DELETE FROM locks WHERE task_id = ?", (args.id,))
+                if new_status in EXIT_STATUSES:
+                    cleanup_task_ephemeral_notes(conn, args.id)
                 conn.execute("COMMIT")
             except sqlite3.IntegrityError as e:
                 conn.execute("ROLLBACK")
@@ -1757,7 +1947,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.only_if_active and not payload["is_active"]:
                 idle_payload = {"emit": False, "reason": "idle"}
                 return emit(idle_payload, as_json, "IDLE: no active work or changes since last digest.")
-            if args.mark_sent or args.mark_meta or args.mark_looper:
+            if args.mark_sent or args.mark_meta or args.mark_looper or args.mark_hygiene:
                 mark_ts = payload["generated_at"]
                 conn.execute("BEGIN IMMEDIATE")
                 if args.mark_sent:
@@ -1766,6 +1956,8 @@ def main(argv: list[str] | None = None) -> int:
                     set_meta(conn, "last_meta_check_at", mark_ts, mark_ts)
                 if args.mark_looper:
                     set_meta(conn, "last_looper_at", mark_ts, mark_ts)
+                if args.mark_hygiene:
+                    set_meta(conn, "last_hygiene_at", mark_ts, mark_ts)
                 conn.execute("COMMIT")
             return emit(payload, as_json, render_digest_text(payload))
 
@@ -1811,16 +2003,42 @@ def main(argv: list[str] | None = None) -> int:
             return emit(items, True)
 
         if args.cmd == "health":
-            budget = compute_brief_budget(os.path.dirname(db_path))
+            t3_dir = os.path.dirname(db_path)
+            budget = compute_brief_budget(t3_dir)
             rec = brief_budget_recommendation(budget)
-            payload = {"brief_budget": budget, "recommendation": rec}
+            hygiene = evaluate_hygiene(conn, t3_dir, budget=budget)
+            payload = {"brief_budget": budget, "recommendation": rec, "hygiene": hygiene}
             txt_lines = [
                 f"Brief budget: {budget['combined_bytes']} bytes (~{budget['est_tokens']} est. tokens) [{budget['status']}]",
                 f"  instructions.md: {budget['instructions_bytes']} bytes",
                 f"  memory.md:       {budget['memory_bytes']} bytes",
+                f"Hygiene: {'RECOMMENDED (' + '; '.join(hygiene['hygiene_reasons']) + ')' if hygiene['hygiene_recommended'] else 'ok'} "
+                f"(prunable ephemeral notes: {hygiene['prunable_ephemeral_notes']}, idle workstreams: {hygiene['idle_workstreams']})",
                 f"Recommendation: {rec}",
             ]
             return emit(payload, as_json, "\n".join(txt_lines))
+
+        if args.cmd == "prune":
+            t3_dir = os.path.dirname(db_path)
+            res = prune_coord_db(
+                conn,
+                t3_dir,
+                keep_hours=args.keep_hours,
+                keep_announce=args.keep_announce,
+                dry_run=args.dry_run,
+                write_archive=not args.no_archive,
+            )
+            if not args.dry_run:
+                render_board(conn, board_path)
+            prefix = "[DRY RUN] Would prune" if args.dry_run else "Pruned"
+            msg = (
+                f"{prefix}: {len(res['archived_workstreams'])} idle workstream(s), "
+                f"{res['pruned_ephemeral_notes']} ephemeral note(s), "
+                f"{res['pruned_announcements']} stale announcement(s), "
+                f"{res['purged_expired_locks']} expired lock(s)"
+                + (f" (archived to {res['archive_path']})" if res["archive_path"] else "")
+            )
+            return emit(res, as_json, msg)
 
         if args.cmd == "status":
             purge_expired_locks(conn)

@@ -367,7 +367,8 @@ def extract_project_brief(repo_root: str, include_memory: bool = False) -> tuple
         if ib + mb > BRIEF_WARN_BYTES:
             bloat_warn = (
                 f"[Brief Bloat Warning: instructions.md ({ib} B) + memory.md ({mb} B) = {ib + mb} B > 10 KiB] "
-                "Prune stale history into `.t3-project/archive.md` so standing rules stay sharp."
+                "Dispatch a Project Hygiene (mini-dream) worker (`references/worker-briefs.md` #9) to verify bullets against live code, "
+                "prune stale history into `.t3-project/archive.md`, run `coord.py prune`, and stamp `coord.py digest --mark-hygiene`."
             )
     except OSError:
         pass
@@ -423,8 +424,15 @@ def extract_horizon_snapshot(repo_root: str, include_deep_reset: bool = False) -
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
             lines: list[str] = []
+            ws_cols = {r[1] for r in conn.execute("PRAGMA table_info('workstreams')").fetchall()}
+            has_ws_status = "status" in ws_cols
+            ws_where = "WHERE COALESCE(w.status, 'active') != 'archived' OR COALESCE(ot.open_cnt, 0) > 0" if has_ws_status else ""
             ws_rows = conn.execute(
-                "SELECT name, goal, next_milestone FROM workstreams ORDER BY name"
+                "SELECT w.name, w.goal, w.next_milestone FROM workstreams w "
+                "LEFT JOIN (SELECT workstream, COUNT(*) AS open_cnt FROM tasks "
+                "WHERE status IN ('waiting','working','ready','merged','queued') GROUP BY workstream) ot "
+                f"ON ot.workstream = w.name {ws_where} "
+                "ORDER BY CASE WHEN COALESCE(ot.open_cnt, 0) > 0 THEN 0 ELSE 1 END, COALESCE(ot.open_cnt, 0) DESC, w.updated_at DESC"
             ).fetchall()
             if ws_rows:
                 lines.append("Workstreams:")

@@ -273,3 +273,36 @@ Return:
 - **Trigger Signals**: <Paste `friction_signals` from `coord.py digest --json`.>
 - **Off-limits (active sibling workers)**: <List active owned paths to avoid collisions.>
 ```
+
+---
+
+## 9. L1 Project Hygiene / "Mini-Dream" Consolidator (`role: "general"`, `isolation: "shared"`, `mode: "async"`)
+
+Dispatched automatically (max 1 active at a time, gated by `coord.py digest --mark-hygiene`) whenever `coord.py health`/`digest` flags `hygiene_recommended: true` (standing brief `> 10 KiB`, `>= 15` landings since last pass, `>= 25` prunable ephemeral notes, or `>= 5` idle workstreams), or after a major milestone ships. Uses a fresh context to verify `.t3-project/` against live repo code and prune noise without touching product code.
+
+```markdown
+## Project Hygiene Mission (Repo-Local "Mini-Dream")
+You are the **Project Hygiene Consolidator** for `<abs-workspace-root>/.t3-project/`. Do NOT edit product source code, do NOT create PRs, and do NOT disturb any currently `working`/`waiting`/`ready`/`merged` tasks.
+Your job is to keep `.t3-project/` razor-sharp (`instructions.md + memory.md <= 10 KiB`, zero stale contradictions, zero historical noise):
+
+1. **Audit against live repo ground truth (`git log`, `AGENTS.md`, `REVIEW.md`, tests):**
+   - Inspect `<abs-workspace-root>/.t3-project/{instructions.md,memory.md}` and run `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> health --json` and `prune --dry-run --json`.
+   - For every bullet in `memory.md` and `instructions.md`, check whether it is still true in the live codebase:
+     - **Delete or collapse to 1 line** any pitfall or invariant already enforced by tests, CI, linters, or `AGENTS.md` / `REVIEW.md`.
+     - **Move out of `memory.md` into `archive.md`**: completed milestone logs, commit SHAs, point-in-time benchmark/RSS numbers, retired architectures, and resolved incidents.
+     - **Remove live task/roadmap status from `memory.md`**: active task progress belongs exclusively in `coord.db` (`workstreams` + `tasks`), never duplicated in `memory.md`.
+     - **Keep `instructions.md` `<= 4.5 KiB`** (preserving top-pinned `## Non-Negotiables`, 5–8 terse rules) and **`memory.md` `<= 3.5 KiB`** (only live cross-worker pitfalls & architectural invariants).
+2. **Prune `coord.db` & orphan files:**
+   - Run `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> prune` to archive idle workstreams (0 open tasks), prune completed/old ephemeral sibling notes (preserving active task notes and durable `pitfall`/`contract`/`reuse`/`friction` notes), trim stale announcements, and re-render `board.md`.
+   - Archive and remove any obsolete one-off files in `.t3-project/` (e.g., `board.legacy.md`, resolved `handoff-*.md`) once their value is captured in `archive.md`.
+3. **Verify & stamp:**
+   - Run `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> health` and confirm `[ok]` (`<= 10 KiB`).
+   - Run `python3 <skill-dir>/scripts/coord.py --root <abs-workspace-root> digest --mark-hygiene --json` so the hygiene trigger resets cleanly.
+
+## Required Final Report (<= 8 lines)
+Return:
+1. **Brief before -> after**: `instructions.md` + `memory.md` byte sizes and `coord.py health` status.
+2. **Pruned from `coord.db`**: idle workstreams archived, ephemeral notes & announcements pruned.
+3. **Removed/Collapsed bullets**: top stale/contradicted/already-enforced items removed or archived.
+4. **Orphan files cleaned**: any retired `.t3-project/` files archived & removed (or None).
+```

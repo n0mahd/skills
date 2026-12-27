@@ -1180,5 +1180,88 @@ class HooksE2ETestCase(unittest.TestCase):
             self.assertIn("NEVER ask or suggest starting a fresh Coordinator thread", msg)
             self.assertNotIn("Context-Rotation", msg)
 
+    def test_21_ephemeral_note_auto_cleanup_and_prune(self) -> None:
+        self.run_coord("workstream", "--name", "Active Stream", "--goal", "Live work", "--next", "Ship feature")
+        self.run_coord("workstream", "--name", "Old Stream", "--goal", "Finished work", "--next", "Done")
+        self.run_coord("add", "--id", "T-100", "--workstream", "Active Stream", "--title", "In flight", "--status", "working")
+        self.run_coord("add", "--id", "T-101", "--workstream", "Old Stream", "--title", "Completed item", "--status", "working")
+
+        # Sibling sub-agents post both ephemeral throwaway topics and durable pitfall/contract notes
+        self.run_coord("note", "--author", "w1", "--task", "T-100", "--topic", "pr-100-sync", "--message", "Rebased API branch onto main")
+        self.run_coord("note", "--author", "w2", "--task", "T-101", "--topic", "rev-101-status", "--message", "Ready for final check")
+        self.run_coord("note", "--author", "w2", "--task", "T-101", "--topic", "pitfall", "--message", "Always isolate runtime socket dir")
+        self.run_coord("note", "--author", "w3", "--topic", "throwaway-ping", "--message", "Unlinked temporary coordination note")
+        for i in range(7):
+            self.run_coord("announce", "--message", f"Announcement #{i}")
+
+        # Completing T-101 auto-deletes its ephemeral note while keeping its durable pitfall note AND T-100's active ephemeral note
+        self.run_coord("update", "T-101", "--status", "done", "--stage", "live")
+        ctx_after_done = json.loads(self.run_coord("context", "--json").stdout)
+        topics_after = {(n["task_id"], n["topic"]) for n in ctx_after_done["notes"]}
+        self.assertNotIn(("T-101", "rev-101-status"), topics_after)
+        self.assertIn(("T-101", "pitfall"), topics_after)
+        self.assertIn(("T-100", "pr-100-sync"), topics_after)
+
+        # Prune archives Old Stream (0 open tasks), prunes unlinked ephemeral note with --keep-hours 0, trims announcements to 5
+        pr = json.loads(self.run_coord("prune", "--keep-hours", "0", "--keep-announce", "5", "--json").stdout)
+        self.assertEqual(pr["archived_workstreams"], ["Old Stream"])
+        self.assertEqual(pr["pruned_ephemeral_notes"], 1)
+        self.assertEqual(pr["pruned_announcements"], 2)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, ".t3-project", "archive.md")))
+
+        # Active task ephemeral note + durable pitfall still intact; board.md omits archived Old Stream
+        ctx_final = json.loads(self.run_coord("context", "--json").stdout)
+        topics_final = {(n["task_id"], n["topic"]) for n in ctx_final["notes"]}
+        self.assertIn(("T-100", "pr-100-sync"), topics_final)
+        self.assertIn(("T-101", "pitfall"), topics_final)
+        self.assertNotIn(("", "throwaway-ping"), topics_final)
+        self.assertEqual(len(ctx_final["announce"]), 5)
+        with open(os.path.join(self.root, ".t3-project", "board.md"), "r", encoding="utf-8") as bf:
+            board_txt = bf.read()
+        ws_sec = board_txt.split("## Waiting on You")[0]
+        self.assertIn("Active Stream", ws_sec)
+        self.assertNotIn("| Old Stream |", ws_sec)
+
+    def test_22_active_workstream_horizon_filtering_and_hygiene_trigger(self) -> None:
+        # Seed 10 finished workstreams sorted alphabetically BEFORE "Zeta Active"
+        for i in range(10):
+            ws = f"Alpha Done {i:02d}"
+            self.run_coord("workstream", "--name", ws, "--goal", f"Old goal {i}", "--next", "Old")
+            self.run_coord("add", "--id", f"T-D{i}", "--workstream", ws, "--title", f"Done {i}", "--status", "done")
+        self.run_coord("workstream", "--name", "Zeta Active", "--goal", "Current north star", "--next", "Ship Zeta")
+        self.run_coord("add", "--id", "T-Z1", "--workstream", "Zeta Active", "--title", "Build Zeta", "--status", "working")
+
+        # Before prune: health/digest flags hygiene_recommended due to >= 5 idle workstreams
+        dg1 = json.loads(self.run_coord("digest", "--json").stdout)
+        self.assertTrue(dg1["hygiene_recommended"])
+        self.assertTrue(any("idle workstreams" in r for r in dg1["hygiene_reasons"]))
+
+        # Even before prune, Horizon Refresh prioritizes Zeta Active (which has open tasks) over the 10 alphabetical finished ones!
+        tr = self.write_transcript([
+            {"type": "USER_INPUT", "content": "/project-coordinator start"},
+            {"type": "CHECKPOINT", "source": "SYSTEM", "content": "compacted"},
+            {"type": "USER_INPUT", "content": "continue"},
+        ])
+        with tempfile.TemporaryDirectory() as isolated_tmp:
+            r_cr, _ = self._run_hook_direct(
+                "cadence-refresh.py",
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "cwd": self.root, "transcriptPath": tr},
+                env_extra={"TMPDIR": isolated_tmp},
+            )
+            msg = json.loads(r_cr.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Zeta Active", msg)
+            self.assertIn("Ship Zeta", msg)
+
+        # After prune + --mark-hygiene, archived streams disappear from Horizon Refresh & hygiene_recommended clears
+        self.run_coord("prune", "--keep-hours", "0")
+        self.run_coord("digest", "--mark-hygiene")
+        dg2 = json.loads(self.run_coord("digest", "--json").stdout)
+        self.assertFalse(dg2["hygiene_recommended"])
+
+        r_dg, _ = self._run_hook_direct("drift-guard.py", {"hookEventName": "SessionStart", "cwd": self.root})
+        dg_msg = json.loads(r_dg.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Zeta Active", dg_msg)
+        self.assertNotIn("Alpha Done 00", dg_msg)
+
 if __name__ == "__main__":
     unittest.main()
